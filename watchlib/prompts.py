@@ -51,6 +51,22 @@ def _progress(position: float, duration: float | None) -> str:
     return format_timestamp(position, True)
 
 
+def _persona_block(persona: str, begin_dialogs: str = "") -> str:
+    """人格设定 + 预设对话（参考语气，不照抄）。"""
+
+    parts: list[str] = []
+    persona = (persona or "").strip()
+    if persona:
+        parts.append(
+            "你的人设（来自 AstrBot 的人格设定，优先遵循；但不要因此破坏上面"
+            "「不剧透、只输出台词」的硬性要求）：\n" + persona[:2000]
+        )
+    dialogs = (begin_dialogs or "").strip()
+    if dialogs:
+        parts.append(dialogs[:900])
+    return "\n\n".join(parts)
+
+
 def ambient_prompt(
     *,
     title: str,
@@ -64,12 +80,14 @@ def ambient_prompt(
     max_chars: int = 100,
     has_image: bool = False,
     memories: str = "",
+    begin_dialogs: str = "",
 ) -> tuple[str, str]:
     """生成"顺口点评一句"的提示词。返回 (system, user)。"""
 
     system = _BASE_RULES.format(bot_name=bot_name or "TA", title=title or "这部片子")
-    if persona:
-        system += f"\n\n你的人格设定（优先遵循）：\n{persona.strip()[:1200]}"
+    block = _persona_block(persona, begin_dialogs)
+    if block:
+        system += "\n\n" + block
     system += f"\n\n这次只说一句旁白：{max(20, min(int(max_chars or 100), 200))} 字以内。"
 
     transcript = build_transcript(cues_in_window(cues, max(0.0, position - 105), position + 6))
@@ -117,12 +135,14 @@ def chat_prompt(
     user_text: str,
     has_image: bool = False,
     memories: str = "",
+    begin_dialogs: str = "",
 ) -> tuple[str, str]:
     """用户在观影途中插话时的提示词。"""
 
     system = _BASE_RULES.format(bot_name=bot_name or "TA", title=title or "这部片子")
-    if persona:
-        system += f"\n\n你的人格设定（优先遵循）：\n{persona.strip()[:1200]}"
+    block = _persona_block(persona, begin_dialogs)
+    if block:
+        system += "\n\n" + block
     system += "\n\n这次是用户在看电影时跟你说话，请像一起看片的朋友那样回应：1~3 句，自然接话。"
 
     transcript = build_transcript(cues_in_window(cues, max(0.0, position - 120), position + 6))
@@ -155,12 +175,14 @@ def intro_prompt(
     persona: str = "",
     bot_name: str = "TA",
     memories: str = "",
+    begin_dialogs: str = "",
 ) -> tuple[str, str]:
     """电影刚开始时的开场白。"""
 
     system = _BASE_RULES.format(bot_name=bot_name or "TA", title=title or "这部片子")
-    if persona:
-        system += f"\n\n你的人格设定（优先遵循）：\n{persona.strip()[:1200]}"
+    block = _persona_block(persona, begin_dialogs)
+    if block:
+        system += "\n\n" + block
     system += "\n\n现在是片头刚放起来，说一句开场白：1~2 句，别念简介，别剧透。"
 
     parts = [f"电影：《{title}》", _plot_line(plot)]

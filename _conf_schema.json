@@ -18,11 +18,18 @@
     "default": "TA",
     "hint": "显示在网页标题和点评气泡里。"
   },
+  "persona_mode": {
+    "description": "人格联动",
+    "type": "string",
+    "default": "auto",
+    "options": ["auto", "manual", "off"],
+    "hint": "auto：跟着 AstrBot 里当前会话的人格设定走（观影时和聊天里是同一个人）。manual：只用下面的 persona_prompt。off：完全不用人格，只用插件自带的「朋友一起看片」语气。"
+  },
   "persona_prompt": {
-    "description": "观影人格补充设定",
+    "description": "人格补充设定",
     "type": "text",
     "default": "",
-    "hint": "会追加到提示词里，例如「你是个毒舌影评人，喜欢吐槽逻辑漏洞，但很懂电影」。留空则使用默认的「像朋友一样小声点评」。"
+    "hint": "auto 模式下会叠加在 AstrBot 人格之上当补充要求；manual 模式下就是完整人格。例如「你是个毒舌影评人，喜欢吐槽逻辑漏洞，但很懂电影」。留空则使用默认的「像朋友一样小声点评」。"
   },
   "comment_interval": {
     "description": "点评间隔（秒）",

@@ -19,10 +19,11 @@ desc: |
   - WebUI 页面：在「扩展功能 → 观影室」里浏览片库、看状态、一键开播
   - AI 点评：字幕上下文 + 可选画面截图，控制频率、避免剧透和重复
   - 长期记忆：直接串联 LivingMemory——开场前读旧记忆，散场后写新记忆
+  - 人格联动：套用 AstrBot 当前会话的人格（提示词/预设对话/名字），观影和聊天是同一个人
   - 零额外依赖：只用 Python 标准库；MKV 等格式可选 ffmpeg 实时转封装
-version: 1.3.0
+version: 1.5.0
 author: AlsoLing
-repo: https://github.com/your-name/astrbot_plugin_watch_together
+repo: https://github.com/AlsoLing/astrbot_plugin_watch_together
 astrbot_version: ">=4.5.7"
 views:
   - name: watch

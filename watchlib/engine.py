@@ -82,6 +82,10 @@ class WatchSession:
     memory_hint: str = ""
     memory_tries: int = 0
     subtitle_note: str = ""
+    persona_name: str = ""
+    persona_prompt: str = ""
+    persona_begin: list = field(default_factory=list)
+    persona_tries: int = 0
 
     def info(self) -> dict:
         return {
@@ -92,6 +96,7 @@ class WatchSession:
             "playback": self.playback,
             "has_sub": bool(self.cues),
             "subtitle": self.subtitle_name,
+            "subtitle_note": self.subtitle_note,
             "plot": self.plot[:400],
             "poster": self.item.poster if self.item else "",
             "source_kind": self.item.source if self.item else "",
@@ -118,6 +123,7 @@ class WatchEngine:
         subtitle_fetcher: Callable[[Any], Awaitable[str]] | None = None,
         memory_provider: Callable[[str | None, str], str] | None = None,
         memory_recaller: Callable[[str | None, str], Awaitable[str]] | None = None,
+        persona_provider: Callable[["WatchSession"], Awaitable[dict]] | None = None,
         on_session_end: Callable[["WatchSession"], None] | None = None,
     ) -> None:
         self.library = library
@@ -130,6 +136,7 @@ class WatchEngine:
         self.subtitle_fetcher = subtitle_fetcher
         self.memory_provider = memory_provider
         self.memory_recaller = memory_recaller
+        self.persona_provider = persona_provider
         self.on_session_end = on_session_end
         self._lock = threading.RLock()
         self._sessions: dict[str, WatchSession] = {}
@@ -190,16 +197,24 @@ class WatchEngine:
             session.subtitle_name = name
         return len(cues)
 
-    async def _ensure_cues(self, session: WatchSession) -> None:
-        """本地没有外挂字幕时，按需提取内嵌字幕或从媒体服务器下载一次。"""
+    async def _ensure_cues(self, session: WatchSession, force: bool = False) -> None:
+        """本地没有外挂字幕时，按需提取内嵌字幕或从媒体服务器下载一次。
 
-        if session.cues or session.item is None or self.subtitle_fetcher is None:
+        ``force=True`` 是网页里「重新获取字幕」用的：清掉失败标记再试一次。
+        """
+
+        if session.item is None or self.subtitle_fetcher is None:
+            return
+        if session.cues and not force:
             return
         with self._lock:
-            if session.cues_loading or session.cues_tried:
+            if session.cues_loading:
+                return
+            if session.cues_tried and not force:
                 return
             session.cues_loading = True
             session.cues_tried = True
+            session.subtitle_note = "正在获取字幕…"
         try:
             text = await self.subtitle_fetcher(session.item)
             if text:
@@ -226,8 +241,71 @@ class WatchEngine:
             with self._lock:
                 session.cues_loading = False
 
-    def schedule_fetch_subtitles(self, session: WatchSession) -> None:
-        self._spawn(self._ensure_cues(session))
+    def schedule_fetch_subtitles(self, session: WatchSession, force: bool = False) -> None:
+        self._spawn(self._ensure_cues(session, force=force))
+
+    # ------------------------------------------------------------------ 人格
+    async def _ensure_persona(self, session: WatchSession) -> None:
+        """开场前读一次 AstrBot 的人格（跟着会话走，改了 45 秒内生效）。"""
+
+        if self.persona_provider is None or session.persona_tries >= 1:
+            return
+        session.persona_tries += 1
+        try:
+            info = await self.persona_provider(session) or {}
+        except Exception as exc:  # noqa: BLE001
+            if self.logger:
+                self.logger.warning(f"[watch-together] 读取人格失败：{exc}")
+            return
+        with self._lock:
+            prompt = str(info.get("prompt") or "").strip()
+            if prompt:
+                session.persona_prompt = prompt
+            name = str(info.get("name") or "").strip()
+            if name:
+                session.persona_name = name
+            dialogs = info.get("begin_dialogs") or []
+            if isinstance(dialogs, list):
+                session.persona_begin = dialogs[:8]
+        if self.logger and (session.persona_prompt or session.persona_name):
+            self.logger.info(
+                f"[watch-together] 已套用 AstrBot 人格：{session.persona_name or '（未命名）'}"
+            )
+
+    def _persona_text(self, session: WatchSession) -> str:
+        """人格提示词 + 配置里的补充要求（去重）。"""
+
+        parts: list[str] = []
+        base = (session.persona_prompt or "").strip()
+        if base:
+            parts.append(base)
+        extra = str(self._cfg("persona_prompt", "") or "").strip()
+        if extra and extra not in base:
+            parts.append(f"补充要求：\n{extra}")
+        return "\n\n".join(parts)[:2400]
+
+    @staticmethod
+    def _persona_dialogs(session: WatchSession) -> str:
+        """把人格的预设对话渲染成"平时说话的样子"，让模型照语气但不照抄。"""
+
+        items = session.persona_begin or []
+        if not items:
+            return ""
+        lines: list[str] = []
+        for item in items[:6]:
+            if not isinstance(item, dict):
+                continue
+            content = str(item.get("content") or "").strip()
+            if not content:
+                continue
+            speaker = "你" if str(item.get("role")) == "assistant" else "对方"
+            lines.append(f"{speaker}：{content[:120]}")
+        if not lines:
+            return ""
+        return "你们平时说话的样子（只参考语气，不要照抄）：\n" + "\n".join(lines)
+
+    def _bot_name(self, session: WatchSession) -> str:
+        return session.persona_name or str(self._cfg("bot_name", "TA") or "TA")
 
     # ------------------------------------------------------------------ 记忆
     async def _ensure_memory(self, session: WatchSession) -> None:
@@ -460,6 +538,7 @@ class WatchEngine:
         try:
             await self._ensure_cues(session)
             await self._ensure_memory(session)
+            await self._ensure_persona(session)
             with self._lock:
                 if session.ended:
                     return None
@@ -479,11 +558,12 @@ class WatchEngine:
                 duration=duration,
                 cues=cues,
                 history=history,
-                persona=str(self._cfg("persona_prompt", "") or ""),
-                bot_name=str(self._cfg("bot_name", "TA") or "TA"),
+                persona=self._persona_text(session),
+                bot_name=self._bot_name(session),
                 max_chars=int(self._cfg("comment_max_chars", 100) or 100),
                 has_image=frame is not None,
                 memories=memories,
+                begin_dialogs=self._persona_dialogs(session),
             )
             raw = await self._call_llm(session, system, user, frame)
             text = prompts.clean_reply(raw, int(self._cfg("comment_max_chars", 100) or 100))
@@ -512,13 +592,15 @@ class WatchEngine:
             return None
         await self._ensure_cues(session)
         await self._ensure_memory(session)
+        await self._ensure_persona(session)
         try:
             system, user = prompts.intro_prompt(
                 title=title,
                 plot=plot,
-                persona=str(self._cfg("persona_prompt", "") or ""),
-                bot_name=str(self._cfg("bot_name", "TA") or "TA"),
+                persona=self._persona_text(session),
+                bot_name=self._bot_name(session),
                 memories=session.memory_hint,
+                begin_dialogs=self._persona_dialogs(session),
             )
             raw = await self._call_llm(session, system, user, None)
             text = prompts.clean_reply(raw, 120)
@@ -542,6 +624,7 @@ class WatchEngine:
             return ""
         await self._ensure_cues(session)
         await self._ensure_memory(session)
+        await self._ensure_persona(session)
         self._append(session, user_text, "user", session.position)
         with self._lock:
             position = session.position
@@ -559,11 +642,12 @@ class WatchEngine:
                 duration=duration,
                 cues=cues,
                 history=history,
-                persona=str(self._cfg("persona_prompt", "") or ""),
-                bot_name=str(self._cfg("bot_name", "TA") or "TA"),
+                persona=self._persona_text(session),
+                bot_name=self._bot_name(session),
                 user_text=user_text,
                 has_image=frame is not None,
                 memories=session.memory_hint,
+                begin_dialogs=self._persona_dialogs(session),
             )
             raw = await self._call_llm(session, system, user, frame)
             text = prompts.clean_reply(raw, 300) or "（想了想，没说话）"

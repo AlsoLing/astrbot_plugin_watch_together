@@ -40,6 +40,7 @@
     nowMeta: $("nowMeta"),
     btnEnd: $("btnEnd"),
     btnSubtitle: $("btnSubtitle"),
+    btnRefetch: $("btnRefetch"),
     btnSubInfo: $("btnSubInfo"),
     subtitleTip: $("subtitleTip"),
     noteList: $("noteList"),
@@ -69,6 +70,12 @@
     tickTimer: null,
     pollTimer: null,
     clockTimer: null,
+    subTimer: null,
+    subTries: 0,
+    localFile: null,
+    localSubUrl: "",
+    subWorker: null,
+    subJob: 0,
     localUrl: "",
     ext: { running: false, base: 0, startedAt: 0 },
     danmakuQueue: [],
@@ -239,9 +246,10 @@
       });
       if (state.localUrl) URL.revokeObjectURL(state.localUrl);
       state.localUrl = URL.createObjectURL(file);
-      await attach(info, { src: state.localUrl, autoplay: true });
+      state.localFile = file;
+      await attach(info, { src: state.localUrl, autoplay: true, file });
       el.btnSubtitle.hidden = false;
-      toast("本地文件模式：如果 AI 对剧情没什么反应，点「加载字幕」把字幕给它。", false, 7000);
+      toast("本地文件模式：正在从影片里提取内嵌字幕，没有的话可以点「加载字幕」手动选。", false, 6000);
     } catch (err) {
       toast(`打开本地文件失败：${err.message}`, true);
     }
@@ -332,11 +340,13 @@
   }
 
   async function attach(info, options = {}) {
+    const localFile = options.file || state.localFile || null;
     if (state.session && state.session.id !== info.id) {
       api(`/api/session/${state.session.id}/end`, { method: "POST" }).catch(() => {});
     }
     stopTimers();
     resetMedia();
+    state.localFile = info.source === "local" ? localFile : null;
 
     state.session = info;
     state.lastId = 0;
@@ -353,6 +363,7 @@
     el.btnEnd.hidden = false;
     el.btnSubtitle.hidden = !(info.source === "local" || !info.has_sub);
     el.btnSubInfo.hidden = Boolean(info.has_sub);
+    el.btnRefetch.hidden = Boolean(info.has_sub);
     el.subtitleTip.hidden = true;
     el.subtitleTip.innerHTML = "";
     el.placeholder.hidden = true;
@@ -382,33 +393,226 @@
 
     await primeHistory();
     startTimers();
-    if (!info.has_sub) {
+    if (info.source === "local") {
+      // 本地文件：服务器看不到它，只能让浏览器自己把字幕轨抽出来
+      const file = state.localFile || localFile;
+      if (file) extractLocalSubtitles(file);
+      else setSubtitleStatus("刷新后浏览器拿不到本地文件了，请重新选择文件或手动加载字幕。");
+    } else if (!info.has_sub) {
       api(`/api/session/${info.id}/fetch-subtitle`, { method: "POST" }).catch(() => {});
-      setTimeout(refreshSubtitleState, 2500);
-      setTimeout(refreshSubtitleState, 6000);
-      setTimeout(() => {
-        if (state.session && !state.session.has_sub) showSubtitleInfo(true);
-      }, 7200);
+      startSubtitleWatchdog(info.id);
     }
   }
 
-  async function refreshSubtitleState() {
-    const session = state.session;
-    if (!session || session.has_sub) return;
+  // ------------------------------------------------------------ 本地文件字幕
+  /** 浏览器里解析 MKV/MP4 的内嵌字幕（Web Worker，不占用页面线程）。 */
+  function getSubWorker() {
+    if (state.subWorker) return state.subWorker;
+    if (typeof Worker === "undefined") return null;
     try {
-      const info = await api(`/api/session/${session.id}`);
-      if (info.has_sub) {
+      state.subWorker = new Worker("/static/subtitle-worker.js");
+    } catch (err) {
+      return null;
+    }
+    state.subWorker.onmessage = onSubWorkerMessage;
+    state.subWorker.onerror = () => {
+      setSubtitleStatus("字幕提取线程挂了，请手动加载字幕文件。");
+    };
+    return state.subWorker;
+  }
+
+  function cancelLocalSubtitleJob() {
+    state.subJob += 1;
+    if (state.localSubUrl) {
+      URL.revokeObjectURL(state.localSubUrl);
+      state.localSubUrl = "";
+    }
+  }
+
+  function extractLocalSubtitles(file) {
+    const session = state.session;
+    if (!session || !file) return;
+    const worker = getSubWorker();
+    if (!worker) {
+      setSubtitleStatus("这个浏览器不支持 Web Worker，没法自动提取内嵌字幕，请点「加载字幕」手动选文件。");
+      return;
+    }
+    state.subJob += 1;
+    const jobId = state.subJob;
+    setSubtitleStatus(`正在从「${file.name}」里提取字幕…`);
+    try {
+      worker.postMessage({ type: "extract", id: jobId, file });
+    } catch (err) {
+      setSubtitleStatus(`字幕提取失败：${err.message}`);
+    }
+  }
+
+  function onSubWorkerMessage(event) {
+    const data = event.data || {};
+    if (data.id !== state.subJob) return; // 上一部片子的结果，丢掉
+    const session = state.session;
+    if (!session) return;
+    if (data.type === "progress") {
+      if (session.has_sub) return;
+      setSubtitleStatus(`正在从影片里提取字幕… ${data.percent || 0}%`);
+      return;
+    }
+    if (data.type === "error") {
+      setSubtitleStatus(`字幕提取失败：${data.message}`);
+      return;
+    }
+    if (data.type === "done") applyLocalCues(session, data);
+  }
+
+  async function applyLocalCues(session, data) {
+    const cues = data.cues || [];
+    const tracks = (data.tracks || []).map((track) =>
+      `${track.codec || "?"}${track.language ? "/" + track.language : ""}${
+        track.bitmap ? "（图片字幕）" : ""
+      }`
+    );
+    if (!cues.length) {
+      const lines = [data.reason || "没有从影片里提取到文本字幕"];
+      if (tracks.length) lines.push("检测到的字幕轨：" + tracks.join("、"));
+      lines.push("可以点「加载字幕」手动选一个 srt / ass 文件。");
+      el.subtitleTip.innerHTML = lines.map((line) => `<div>${escapeHtml(line)}</div>`).join("");
+      el.subtitleTip.hidden = false;
+      return;
+    }
+    const srt = cuesToSrt(cues);
+    try {
+      const result = await api(`/api/session/${session.id}/subtitle`, {
+        method: "POST",
+        body: { text: srt, name: `${session.title || "本地影片"}.内嵌字幕.srt` },
+      });
+      if (result.ok) {
         session.has_sub = true;
-        session.subtitle = info.subtitle || "媒体服务器字幕";
+        session.subtitle = `内嵌字幕（${result.count} 条）`;
         setupTrack(state.baseOffset);
         el.nowMeta.textContent = metaLine(session);
         el.btnSubInfo.hidden = true;
-        el.subtitleTip.hidden = true;
-        toast("字幕已加载（内嵌/媒体服务器）");
+        el.btnRefetch.hidden = true;
+        setSubtitleStatus("");
+        toast(`已从影片里提取 ${result.count} 条字幕，AI 现在能读台词了。`, false, 6000);
+        return;
       }
     } catch (err) {
-      /* ignore */
+      /* 服务器连不上时退回本地 blob 显示 */
     }
+    state.localSubUrl = URL.createObjectURL(
+      new Blob([cuesToVtt(cues)], { type: "text/vtt;charset=utf-8" })
+    );
+    session.has_sub = true;
+    session.subtitle = `内嵌字幕（${cues.length} 条）`;
+    setupTrack(state.baseOffset);
+    el.nowMeta.textContent = metaLine(session);
+    setSubtitleStatus("");
+    toast(`已提取 ${cues.length} 条字幕（只在本地显示，AI 暂时读不到）。`, false, 6000);
+  }
+
+  function pad3(value) {
+    return String(value).padStart(3, "0");
+  }
+
+  function clockSrt(seconds) {
+    const total = Math.max(0, Math.round((Number(seconds) || 0) * 1000));
+    const h = Math.floor(total / 3600000);
+    const m = Math.floor((total % 3600000) / 60000);
+    const s = Math.floor((total % 60000) / 1000);
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(
+      2,
+      "0"
+    )},${pad3(total % 1000)}`;
+  }
+
+  function clockVtt(seconds) {
+    return clockSrt(seconds).replace(",", ".");
+  }
+
+  function cuesToSrt(cues) {
+    const lines = [];
+    cues.forEach((cue, index) => {
+      lines.push(String(index + 1));
+      lines.push(`${clockSrt(cue.s)} --> ${clockSrt(cue.e)}`);
+      lines.push(cue.t);
+      lines.push("");
+    });
+    return lines.join("\n");
+  }
+
+  function cuesToVtt(cues) {
+    const lines = ["WEBVTT", ""];
+    cues.forEach((cue) => {
+      lines.push(`${clockVtt(cue.s)} --> ${clockVtt(cue.e)}`);
+      lines.push(cue.t);
+      lines.push("");
+    });
+    return lines.join("\n");
+  }
+
+  /**
+   * 字幕守候：后台抓字幕可能要十几秒（媒体服务器要逐个轨号试），
+   * 这里持续轮询直到拿到字幕，或者确认真的没有。
+   */
+  function startSubtitleWatchdog(sessionId) {
+    stopSubtitleWatchdog();
+    state.subTries = 0;
+    const tick = async () => {
+      const session = state.session;
+      if (!session || session.id !== sessionId) return;
+      if (session.has_sub) {
+        stopSubtitleWatchdog();
+        return;
+      }
+      state.subTries += 1;
+      try {
+        const info = await api(`/api/session/${session.id}`);
+        if (info.has_sub) {
+          applySubtitle(session, info);
+          stopSubtitleWatchdog();
+          return;
+        }
+        if (info.subtitle_note) setSubtitleStatus(`字幕：${info.subtitle_note}`);
+      } catch (err) {
+        /* 网络抖动就继续等 */
+      }
+      if (state.subTries >= 25) {
+        setSubtitleStatus("");
+        showSubtitleInfo(true);
+        return;
+      }
+      state.subTimer = setTimeout(tick, state.subTries < 6 ? 1500 : 3000);
+    };
+    state.subTimer = setTimeout(tick, 1500);
+  }
+
+  function stopSubtitleWatchdog() {
+    if (state.subTimer) {
+      clearTimeout(state.subTimer);
+      state.subTimer = null;
+    }
+  }
+
+  function applySubtitle(session, info) {
+    session.has_sub = true;
+    session.subtitle = info.subtitle || "媒体服务器字幕";
+    setupTrack(state.baseOffset);
+    el.nowMeta.textContent = metaLine(session);
+    el.btnSubInfo.hidden = true;
+    el.btnRefetch.hidden = true;
+    el.subtitleTip.hidden = true;
+    el.subtitleTip.innerHTML = "";
+    toast(`字幕已加载：${session.subtitle}`);
+  }
+
+  function setSubtitleStatus(text) {
+    if (!text) {
+      el.subtitleTip.hidden = true;
+      el.subtitleTip.innerHTML = "";
+      return;
+    }
+    el.subtitleTip.innerHTML = `<div>${escapeHtml(text)}</div>`;
+    el.subtitleTip.hidden = false;
   }
 
   /** 字幕诊断：把「为什么没有字幕」说清楚，别让人瞎猜。 */
@@ -418,12 +622,7 @@
     try {
       const info = await api(`/api/session/${session.id}/subtitle-info`);
       if (info.has_sub) {
-        session.has_sub = true;
-        session.subtitle = info.subtitle || session.subtitle || "字幕";
-        setupTrack(state.baseOffset);
-        el.nowMeta.textContent = metaLine(session);
-        el.btnSubInfo.hidden = true;
-        el.subtitleTip.hidden = true;
+        applySubtitle(session, info);
         return;
       }
       const lines = [];
@@ -441,12 +640,35 @@
         lines.push("内嵌字幕轨：" + tracks.map((track) => track.codec).join("、") + "（图片字幕）");
       }
       if (info.sidecar?.found) lines.push(`外挂字幕：${info.sidecar.found}`);
+      const attempts = info.media_server?.attempts || [];
+      if (attempts.length) {
+        lines.push(
+          "媒体服务器抓字幕：" +
+            attempts
+              .slice(-6)
+              .map((item) => `${item.step} → ${item.detail}`)
+              .join("；")
+        );
+      }
       if (info.note) lines.push(`状态：${info.note}`);
-      if (info.item?.remote) lines.push("片源来自媒体服务器，文件本身可能在 NAS 的另一台机器上。");
+      if (info.item?.remote) lines.push("片源来自媒体服务器，AstrBot 不一定能读到原始 MKV 文件。");
       el.subtitleTip.innerHTML = lines.map((line) => `<div>${escapeHtml(line)}</div>`).join("");
       el.subtitleTip.hidden = !lines.length;
     } catch (err) {
       if (!auto) toast(`字幕诊断失败：${err.message}`, true);
+    }
+  }
+
+  /** 手动重新抓一次字幕（绕过后台的失败缓存）。 */
+  async function refetchSubtitle() {
+    const session = state.session;
+    if (!session) return;
+    try {
+      await api(`/api/session/${session.id}/fetch-subtitle?force=1`, { method: "POST" });
+      setSubtitleStatus("正在重新获取字幕…");
+      startSubtitleWatchdog(session.id);
+    } catch (err) {
+      toast(`重新获取失败：${err.message}`, true);
     }
   }
 
@@ -473,7 +695,9 @@
     track.label = "字幕";
     track.srclang = "zh";
     track.default = true;
-    track.src = `/api/session/${session.id}/subtitles.vtt?offset=${offset || 0}&v=${Date.now()}`;
+    track.src = state.localSubUrl
+      ? state.localSubUrl
+      : `/api/session/${session.id}/subtitles.vtt?offset=${offset || 0}&v=${Date.now()}`;
     track.addEventListener("load", () => {
       const list = el.video.textTracks;
       if (list && list.length) list[0].mode = "showing";
@@ -514,6 +738,7 @@
   }
 
   function resetMedia() {
+    cancelLocalSubtitleJob();
     try {
       el.video.pause();
     } catch (err) {
@@ -622,6 +847,7 @@
     if (state.pollTimer) clearInterval(state.pollTimer);
     if (state.clockTimer) clearInterval(state.clockTimer);
     state.tickTimer = state.pollTimer = state.clockTimer = null;
+    stopSubtitleWatchdog();
   }
 
   async function tick() {
@@ -894,6 +1120,7 @@
     });
     el.btnSubtitle.addEventListener("click", () => el.localSub.click());
     el.btnSubInfo.addEventListener("click", () => showSubtitleInfo(false));
+    el.btnRefetch.addEventListener("click", refetchSubtitle);
     el.btnExternal.addEventListener("click", startExternal);
     el.btnEnd.addEventListener("click", endSession);
     el.btnSettings.addEventListener("click", openSettings);

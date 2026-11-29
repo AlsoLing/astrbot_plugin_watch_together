@@ -11,6 +11,7 @@
 - ``mediaserver``      Jellyfin / Emby 客户端
 - ``memory``           本地观影记忆 + 通用记忆插件桥
 - ``livingmemory``     串联 LivingMemory 长期记忆（读写它的记忆引擎）
+- ``persona``          读取 AstrBot 的人格设定（提示词/预设对话/名字）
 - ``players``          局域网播放器自动识别
 
 这个包由 ``main.py`` 按文件路径加载，不依赖插件目录是否在 ``sys.path`` 里。
@@ -25,6 +26,7 @@ __all__ = [
     "media",
     "mediaserver",
     "memory",
+    "persona",
     "players",
     "prompts",
     "server",

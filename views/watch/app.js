@@ -131,6 +131,7 @@
     const ms = data.media_server || {};
     const watcher = data.watcher || {};
     const memory = data.memory || {};
+    const persona = data.persona || {};
     const sessions = data.sessions || [];
 
     el.subtitle.textContent = `v${data.version || ""} · 观影室 ${
@@ -187,6 +188,22 @@
             ? `${watcher.playing[0].device} · ${watcher.playing[0].title}`
             : "Jellyfin / Emby 会话或 VLC Web 界面",
         error: Boolean(watcher.error),
+      },
+      {
+        label: "人格联动",
+        value: !persona.enabled
+          ? "已关闭"
+          : persona.name || (persona.mode === "manual" ? "手写人设" : "未读到"),
+        note: !persona.enabled
+          ? "persona_mode = off，只用插件自带语气"
+          : persona.mode === "manual"
+            ? "使用插件里的 persona_prompt"
+            : persona.source === "session"
+              ? "跟着当前会话的人格走，观影时和聊天里是同一个人"
+              : persona.source === "default"
+                ? "使用 AstrBot 默认人格"
+                : persona.error || "还没读到人格，可在 AstrBot「配置 → 人格」里设置",
+        error: Boolean(persona.enabled && persona.error),
       },
       {
         label: "长期记忆",

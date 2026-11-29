@@ -79,6 +79,7 @@ _mediaserver_mod = importlib.import_module(f"{_LIB}.mediaserver")
 _embedded_mod = importlib.import_module(f"{_LIB}.embedded")
 _memory_mod = importlib.import_module(f"{_LIB}.memory")
 _living_mod = importlib.import_module(f"{_LIB}.livingmemory")
+_persona_mod = importlib.import_module(f"{_LIB}.persona")
 _players_mod = importlib.import_module(f"{_LIB}.players")
 _subtitles_mod = importlib.import_module(f"{_LIB}.subtitles")
 try:
@@ -99,6 +100,7 @@ embedded_extract = _embedded_mod.extract_for
 WatchMemory = _memory_mod.WatchMemory
 MemoryBridge = _memory_mod.MemoryBridge
 LivingMemoryClient = _living_mod.LivingMemoryClient
+PersonaBridge = _persona_mod.PersonaBridge
 PlayerWatcher = _players_mod.PlayerWatcher
 format_timestamp = _subtitles_mod.format_timestamp
 find_local_subtitle = _media_mod.find_local_subtitle
@@ -107,7 +109,7 @@ native_extract = getattr(_native_mod, "extract", None) if _native_mod else None
 native_probe = getattr(_native_mod, "probe", None) if _native_mod else None
 
 PLUGIN_NAME = "astrbot_plugin_watch_together"
-PLUGIN_VERSION = "1.3.0"
+PLUGIN_VERSION = "1.5.0"
 
 # Dashboard 可视化视图用的辅助模块（老版本 AstrBot 可能没有）
 try:
@@ -185,6 +187,17 @@ class WatchTogetherPlugin(Star):
             submit=self._submit if self._loop else None,
             webhook=str(self.config.get("memory_webhook") or ""),
         )
+
+        # 人格：跟着 AstrBot 里配置的会话人格走，观影时和聊天里是同一个人
+        self._persona = PersonaBridge(
+            self.context,
+            lambda: self.config,
+            logger=logger,
+        )
+        if self._persona.mode == "auto":
+            logger.info(
+                "[watch-together] 人格联动已开启：观影时会套用 AstrBot 当前会话的人格设定"
+            )
         if self._memory_enabled and self._living.enabled:
             logger.info(
                 "[watch-together] LivingMemory 串联已开启：开场前读旧记忆，散场后写入新记忆"
@@ -215,6 +228,7 @@ class WatchTogetherPlugin(Star):
             subtitle_fetcher=self._fetch_subtitle,
             memory_provider=self._memory_context,
             memory_recaller=self._recall_memory,
+            persona_provider=self._persona_for_session,
             on_session_end=self._remember_session,
         )
         self._watcher = PlayerWatcher(
@@ -298,6 +312,12 @@ class WatchTogetherPlugin(Star):
         library = self.engine.library
         items = library.items()
         active = [s for s in self.engine.all_sessions() if not s.ended]
+        persona_status = self._persona.status()
+        if self._persona.enabled and not persona_status.get("name"):
+            # 状态页第一次打开时顺手读一次默认人格，卡片才不会一直显示"未读到"
+            with contextlib.suppress(Exception):
+                self._persona.peek("")
+                persona_status = self._persona.status()
         return {
             "ok": True,
             "version": PLUGIN_VERSION,
@@ -321,6 +341,7 @@ class WatchTogetherPlugin(Star):
                 "recent": len(self._memory.recent(n=100)) if self._memory else 0,
                 "livingmemory": self._living.status(),
             },
+            "persona": persona_status,
             "sessions": [
                 {
                     "id": s.id,
@@ -480,8 +501,14 @@ class WatchTogetherPlugin(Star):
             },
             "sidecar": {"found": "", "tag": ""},
             "embedded": {"ffmpeg": bool(self._ffmpeg), "tracks": []},
+            "media_server": {},
             "hint": "",
         }
+        if self._media_server is not None:
+            try:
+                info["media_server"] = self._media_server.subtitle_report()
+            except Exception:  # noqa: BLE001
+                info["media_server"] = {}
         bitmap_only = False
         if path is not None and path.is_file():
             try:
@@ -500,7 +527,11 @@ class WatchTogetherPlugin(Star):
             text_tracks = [track for track in tracks if not track.get("bitmap")]
             bitmap_only = bool(tracks) and not text_tracks
         elif item is not None and item.remote_stream:
-            info["hint"] = "这个条目来自媒体服务器，NAS 上看不到原始文件；字幕只能从媒体服务器取。"
+            info["hint"] = (
+                "这个条目来自媒体服务器，AstrBot 看不到 MKV 原始文件；"
+                "字幕只能从媒体服务器取（见下面的抓取记录）。"
+            )
+        attempts = (info["media_server"] or {}).get("attempts") or []
         if session.cues:
             info["hint"] = f"字幕已加载：{session.subtitle_name or '文本字幕'}"
         elif bitmap_only:
@@ -510,7 +541,18 @@ class WatchTogetherPlugin(Star):
                 "转成文本字幕，或者手动上传一份 srt。"
             )
         elif info["sidecar"]["found"]:
-            info["hint"] = "找到了外挂字幕文件，点「重新获取字幕」再试一次。"
+            info["hint"] = "找到了外挂字幕文件，点「重新获取」再试一次。"
+        elif attempts and any("图片字幕" in str(a.get("detail", "")) for a in attempts):
+            info["hint"] = (
+                "媒体服务器上只有图片字幕（PGS / VobSub），转不成文本。"
+                "要么在绿联影视中心里看，要么手动上传一份 srt。"
+            )
+        elif item is not None and item.remote_stream and not (info["media_server"] or {}).get("enabled"):
+            info["hint"] = (
+                "片源来自媒体服务器，但没有启用媒体服务器直连，也没有能读到的本地 MKV。"
+                "请在插件配置里开启 media_server（并填地址/密钥），"
+                "或者把电影目录加进 media_dirs / media_server_path_map。"
+            )
         elif not info["hint"]:
             info["hint"] = (
                 "没检测到可读的字幕轨。可能是硬字幕、字幕名字对不上，或者文件在 NAS 上"
@@ -546,6 +588,17 @@ class WatchTogetherPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[watch-together] 读取 LivingMemory 失败：{exc}")
             return ""
+
+    async def _persona_for_session(self, session) -> dict:
+        """读取当前会话在 AstrBot 里配置的人格（auto 模式）。"""
+
+        if not self._persona.enabled:
+            return {}
+        try:
+            return await self._persona.resolve(getattr(session, "umo", "") or "")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[watch-together] 读取人格失败：{exc}")
+            return {}
 
     async def _remember_living(self, text: str, umo: str | None, title: str) -> None:
         try:
@@ -773,6 +826,9 @@ class WatchTogetherPlugin(Star):
             async for result in self._status(event):
                 yield result
             return
+        if lowered in ("人格", "persona", "人设"):
+            yield event.plain_result(await self._persona_report(event))
+            return
         if lowered in ("列表", "list", "片库", ""):
             yield event.plain_result(await self._render_library())
             return
@@ -783,6 +839,7 @@ class WatchTogetherPlugin(Star):
                 "/观影 1 —— 按序号点播\n"
                 "/观影 片名关键字 —— 搜索并点播\n"
                 "/观影 状态 —— 看当前进度\n"
+                "/观影 人格 —— 看看观影时用的是谁的人格\n"
                 "/观影 停止 —— 结束本次观影\n\n"
                 "在电脑浏览器打开观影室地址就能看电影；"
                 "看电影时直接在这里说话，我会接着剧情跟你聊。"
@@ -875,9 +932,57 @@ class WatchTogetherPlugin(Star):
             f"🎬 《{session.title}》",
             f"进度：{format_timestamp(session.position, True)} · {state}",
             f"字幕：{session.subtitle_name or '无'} · 已记录 {len(session.comments)} 条",
+            f"人格：{session.persona_name or self._persona_name_hint()}",
             f"网页：{self._page_url(session.id)}",
         ]
         yield event.plain_result("\n".join(lines))
+
+    def _persona_name_hint(self) -> str:
+        status = self._persona.status()
+        if not self._persona.enabled:
+            return "未启用（persona_mode = off）"
+        if status.get("name"):
+            return status["name"]
+        return "还没读到（发送 /观影 人格 查看）"
+
+    async def _persona_report(self, event: AstrMessageEvent) -> str:
+        """`/观影 人格`：告诉你观影时到底用的是谁。"""
+
+        if not self._persona.enabled:
+            return (
+                "🎭 人格联动已关闭（persona_mode = off）。\n"
+                "现在只用插件配置里的 persona_prompt。想跟着 AstrBot 的人格走，"
+                "把 persona_mode 改回 auto。"
+            )
+        info: dict = {}
+        with contextlib.suppress(Exception):
+            info = await self._persona.resolve(event.unified_msg_origin)
+        status = self._persona.status()
+        prompt = str((info or {}).get("prompt") or "").strip()
+        if not prompt:
+            lines = ["🎭 没读到 AstrBot 的人格，观影时只会用插件里的 persona_prompt。"]
+            if status.get("error"):
+                lines.append(f"原因：{status['error']}")
+            lines.append(
+                "可以在 AstrBot 后台「配置 → 人格」里创建一个人格并设为当前会话使用；"
+                "也可以把 persona_mode 设为 manual，直接用插件里的 persona_prompt。"
+            )
+            return "\n".join(lines)
+        source = {
+            "session": "当前会话配置的人格",
+            "default": "AstrBot 默认人格",
+            "manual": "插件配置 manual",
+        }.get(str(info.get("source") or ""), "AstrBot 人格")
+        preview = re.sub(r"\s+", " ", prompt)[:160]
+        lines = [
+            f"🎭 观影时的人格：{info.get('name') or '（未命名）'}",
+            f"来源：{source} · 提示词 {len(prompt)} 字 · 预设对话 {len(info.get('begin_dialogs') or [])} 条",
+            f"开头是：{preview}…" if len(prompt) > 160 else f"内容：{preview}",
+        ]
+        extra = str(self.config.get("persona_prompt") or "").strip()
+        if extra:
+            lines.append("另外叠加了插件里的 persona_prompt 作为补充要求。")
+        return "\n".join(lines)
 
     # ------------------------------------------------------------------ 聊天桥
     @filter.event_message_type(filter.EventMessageType.ALL)

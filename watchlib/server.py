@@ -28,7 +28,7 @@ from .ffmpeg import build_command
 
 __all__ = ["ServerContext", "WatchHTTPServer", "start_server", "stop_server"]
 
-VERSION = "1.3.0"
+VERSION = "1.5.0"
 CHUNK = 256 * 1024
 SESSION_ROUTE = re.compile(r"^/api/session/([0-9a-fA-F]{6,32})(?:/([a-zA-Z.-]+))?$")
 STREAM_ROUTE = re.compile(r"^/api/stream/([0-9a-fA-F]{6,32})$")
@@ -38,6 +38,7 @@ STATIC_FILES = {
     "index.html": "text/html; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
+    "subtitle-worker.js": "application/javascript; charset=utf-8",
     "favicon.svg": "image/svg+xml",
 }
 
@@ -351,8 +352,13 @@ class WatchHandler(BaseHTTPRequestHandler):
                 session = self._require_session(session_id)
                 if session is None:
                     return
-                self.ctx.engine.schedule_fetch_subtitles(session)
-                return self._send_json({"ok": True})
+                force = (query.get("force", ["0"])[0] or "").lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                )
+                self.ctx.engine.schedule_fetch_subtitles(session, force=force)
+                return self._send_json({"ok": True, "force": force})
             if action == "settings":
                 payload = self._json_body()
                 return self._send_json(self.ctx.engine.update_settings(session_id, payload))

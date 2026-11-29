@@ -33,6 +33,35 @@ DEFAULT_TIMEOUT = 8
 DEFAULT_REFRESH = 300
 TEXT_SUBTITLE_CODECS = {"srt", "subrip", "ass", "ssa", "webvtt", "vtt", "mov_text", "text"}
 
+# 不同版本的 Jellyfin / Emby / 绿联对字幕接口的路径要求不一样：
+# 有的要 mediaSourceId，有的要 startPositionTicks 段，有的只认 .vtt。
+_SUBTITLE_VARIANTS = (
+    "/Videos/{item}/{source}/Subtitles/{index}/Stream.srt",
+    "/Videos/{item}/{source}/Subtitles/{index}/0/Stream.srt",
+    "/Videos/{item}/Subtitles/{index}/Stream.srt",
+    "/Videos/{item}/{source}/Subtitles/{index}/Stream.vtt",
+    "/Videos/{item}/{source}/Subtitles/{index}/0/Stream.vtt",
+    "/Videos/{item}/{source}/Subtitles/{index}/Stream.ass",
+)
+
+# 片单里没有字幕流信息时，盲探前几个轨道号（通常字幕在 0~5）
+_BLIND_INDEXES = tuple(range(0, 6))
+
+# 一次抓字幕总共允许花多久（秒），避免「没字幕」时把页面卡住
+_SUB_BUDGET = 15.0
+
+# 一次失败后隔多久再重试（秒）：媒体服务器可能后来才把字幕扫出来
+_SUB_RETRY_AFTER = 180.0
+
+# 记住最近几部片的字幕文本，避免每次打开播放页都重新抓一遍
+_SUB_CACHE_SIZE = 6
+
+_ZH_LANG_TOKENS = {
+    "chi", "zho", "zh", "zh-cn", "zh-hans", "zh-hant", "zh_cn", "zh_tw",
+    "chs", "cht", "sc", "tc", "cn", "chinese", "yue", "cmn",
+    "中文", "简体", "繁体", "中字",
+}
+
 
 class MediaServerError(RuntimeError):
     """媒体服务器不可用 / 返回异常。"""
@@ -207,7 +236,7 @@ class MediaServerClient:
             if not isinstance(stream, dict) or stream.get("Type") != "Subtitle":
                 continue
             codec = str(stream.get("Codec") or "").lower()
-            if stream.get("IsTextSubtitleStream") or codec in TEXT_SUBTITLE_CODECS:
+            if _is_text_codec(codec, stream):
                 subtitle = stream
                 break
         tags = item.get("ImageTags") or {}
@@ -247,13 +276,126 @@ class MediaServerClient:
         url = f"{self.base}/Videos/{item_id}/{source_id}/Subtitles/{index}/Stream.srt"
         return url + (f"?{urllib.parse.urlencode(query)}" if query else "")
 
-    def fetch_subtitle(self, item_id: str, source_id: str, index: int) -> str:
+    def subtitle_url_variants(
+        self, item_id: str, source_id: str, index: int
+    ) -> list[str]:
+        """同一份字幕的多种 URL 写法（不同服务器版本只认其中一种）。"""
+
+        query = {"api_key": self.auth_token} if self.auth_token else None
+        suffix = f"?{urllib.parse.urlencode(query)}" if query else ""
+        source = source_id or item_id
+        return [
+            self.base
+            + pattern.format(item=item_id, source=source, index=int(index))
+            + suffix
+            for pattern in _SUBTITLE_VARIANTS
+        ]
+
+    def _get_bytes(self, url: str, timeout: float | None = None) -> bytes:
+        """GET 一个完整 URL 取原始字节（字幕接口专用）。"""
+
+        if not self.base:
+            raise MediaServerError("没有填写媒体服务器地址")
+        if not self.auth_token:
+            self.authenticate()
+        headers = self._base_headers()
+        request = urllib.request.Request(url, headers=headers, method="GET")
+        request.add_header("X-Emby-Authorization", self._authentication_header())
+        try:
+            with urllib.request.urlopen(
+                request, timeout=timeout if timeout else self.timeout
+            ) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise MediaServerError("鉴权失败，请检查 API Key 或账号密码") from exc
+            raise MediaServerError(f"媒体服务器返回 HTTP {exc.code}") from exc
+        except urllib.error.URLError as exc:
+            raise MediaServerError(f"连接失败：{exc.reason}") from exc
+        except (TimeoutError, OSError) as exc:
+            raise MediaServerError(f"连接失败：{exc}") from exc
+
+    def item_detail(self, item_id: str) -> dict:
+        """取单个条目（含 MediaStreams），用来精确找字幕轨号。"""
+
+        user_id = self.resolve_user()
         data = self._request(
-            f"/Videos/{item_id}/{source_id}/Subtitles/{index}/Stream.srt",
-            {"api_key": self.auth_token} if self.auth_token else None,
-            raw=True,
+            f"/Users/{user_id}/Items/{item_id}",
+            {"Fields": "MediaSources,MediaStreams,Path"},
         )
-        return decode_subtitle_bytes(data)
+        return data if isinstance(data, dict) else {}
+
+    def subtitle_streams(self, item_id: str) -> list[dict]:
+        """条目的全部字幕轨（含位图轨，供诊断用）。"""
+
+        try:
+            detail = self.item_detail(item_id)
+        except MediaServerError:
+            raise
+        except Exception:  # noqa: BLE001
+            return []
+
+        sources = detail.get("MediaSources")
+        if not isinstance(sources, list) or not sources:
+            sources = [detail]
+
+        streams: list[dict] = []
+        seen: set[int] = set()
+        for source in sources:
+            if not isinstance(source, dict):
+                continue
+            for stream in source.get("MediaStreams") or []:
+                if not isinstance(stream, dict):
+                    continue
+                if str(stream.get("Type") or "") != "Subtitle":
+                    continue
+                try:
+                    index = int(stream.get("Index"))
+                except (TypeError, ValueError):
+                    continue
+                if index in seen:
+                    continue
+                seen.add(index)
+                codec = str(stream.get("Codec") or "").lower()
+                streams.append(
+                    {
+                        "index": index,
+                        "codec": codec,
+                        "language": str(stream.get("Language") or "").lower(),
+                        "title": str(
+                            stream.get("DisplayTitle") or stream.get("Title") or ""
+                        ),
+                        "text": _is_text_codec(codec, stream),
+                        "default": bool(stream.get("IsDefault")),
+                        "forced": bool(stream.get("IsForced")),
+                        "delivery": str(stream.get("DeliveryUrl") or ""),
+                    }
+                )
+        return streams
+
+    def fetch_subtitle_index(self, item_id: str, source_id: str, index: int) -> str:
+        """按轨号抓字幕：依次试各种 URL 写法，拿到像字幕的文本就返回。"""
+
+        last_error: MediaServerError | None = None
+        for url in self.subtitle_url_variants(item_id, source_id, index):
+            try:
+                data = self._get_bytes(url)
+            except MediaServerError as exc:
+                last_error = exc
+                if "鉴权" in str(exc):
+                    raise
+                continue
+            if not data:
+                continue
+            text = decode_subtitle_bytes(data)
+            if _looks_like_subtitle(text):
+                return text
+        if last_error is not None and not self.base:
+            raise last_error
+        return ""
+
+    def fetch_subtitle(self, item_id: str, source_id: str, index: int) -> str:
+        return self.fetch_subtitle_index(item_id, source_id or item_id, int(index))
 
 
 class MediaServerSource:
@@ -275,7 +417,9 @@ class MediaServerSource:
         self._error = ""
         self._updated = 0.0
         self._last_count = 0
-        self._sub_probe_failed: set[str] = set()
+        self._sub_fail_at: dict[str, float] = {}
+        self._sub_cache: dict[str, tuple[int, str]] = {}
+        self._sub_attempts: list[dict] = []
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -371,7 +515,7 @@ class MediaServerSource:
             self._last_count = len(items)
             self._error = ""
             self._updated = time.time()
-            self._sub_probe_failed.clear()
+            self._sub_fail_at.clear()
         return True
 
     def _to_item(self, movie: dict, client: MediaServerClient) -> MediaItem:
@@ -516,35 +660,150 @@ class MediaServerSource:
         """抓媒体服务器上的字幕。
 
         绿联 / 部分 Emby 变体在片单里不一定给出 Subtitle 流，``remote_sub_index``
-        可能是空的。这里按「已知索引 → 0..7 逐个探测」兜底，拿到像字幕的文本就返回。
+        可能是空的。这里的顺序是：
+
+        1. 片单里已经给出的轨号；
+        2. 拉一次 ``/Items/{id}`` 拿到真实的 MediaStreams，按「中文优先、文本优先」挑；
+        3. 还不行就盲探 0~5 号轨。
+
+        每一步都记进 ``_sub_attempts``，网页里的「字幕诊断」会把它显示出来。
         """
 
-        if item is None or not item.remote_id or item.remote_id in self._sub_probe_failed:
+        if item is None or not item.remote_id:
             return ""
+        key = str(item.remote_id)
+
+        with self._lock:
+            cached = self._sub_cache.get(key)
+            failed_at = self._sub_fail_at.get(key, 0.0)
+        if cached is not None:
+            item.remote_sub_index = cached[0]
+            return cached[1]
+        if failed_at and time.time() - failed_at < _SUB_RETRY_AFTER:
+            return ""
+
         client = self.client()
         source_id = item.remote_source_id or item.remote_id
+        deadline = time.monotonic() + _SUB_BUDGET
 
-        indexes: list[int] = []
+        candidates: list[int] = []
+        bitmap_indexes: set[int] = set()
+        streams: list[dict] = []
+        try:
+            streams = client.subtitle_streams(item.remote_id)
+        except MediaServerError as exc:
+            if "鉴权" in str(exc):
+                raise
+            self._log_attempt(item, "查询字幕流", f"失败：{exc}")
+        except Exception as exc:  # noqa: BLE001
+            self._log_attempt(item, "查询字幕流", f"失败：{exc}")
+        else:
+            if streams:
+                self._log_attempt(
+                    item,
+                    "查询字幕流",
+                    "、".join(
+                        f"{s['index']}:{s['codec'] or '?'}"
+                        f"{'/位图' if not s['text'] else ''}"
+                        f"{'/' + s['language'] if s['language'] else ''}"
+                        for s in streams
+                    ),
+                )
+            else:
+                self._log_attempt(item, "查询字幕流", "服务器没有返回任何字幕轨")
+
+        for stream in _rank_streams(streams):
+            # 服务器给了 DeliveryUrl 就直接用（哪怕是它标成"未知"的字幕格式）
+            delivery = stream.get("delivery") or ""
+            if delivery:
+                target = delivery if delivery.startswith(("http://", "https://")) else client.base + delivery
+                try:
+                    data = client._get_bytes(target)  # noqa: SLF001 - 同模块内部协作
+                except Exception:  # noqa: BLE001
+                    data = b""
+                if data:
+                    text = decode_subtitle_bytes(data)
+                    if _looks_like_subtitle(text):
+                        item.remote_sub_index = int(stream["index"])
+                        self._remember_subtitle(key, int(stream["index"]), text)
+                        self._log_attempt(item, f"DeliveryUrl {stream['index']}", "成功")
+                        return text
+            if not stream["text"]:
+                bitmap_indexes.add(int(stream["index"]))
+                continue
+            if int(stream["index"]) not in candidates:
+                candidates.append(int(stream["index"]))
+
         if item.remote_sub_index is not None:
-            indexes.append(int(item.remote_sub_index))
-        indexes.extend(index for index in range(0, 8) if index not in indexes)
+            known = int(item.remote_sub_index)
+            if known not in candidates:
+                candidates.insert(0, known)
+        for index in _BLIND_INDEXES:
+            if index not in candidates:
+                candidates.append(index)
 
-        for index in indexes[:6]:
+        for index in candidates[:8]:
+            if time.monotonic() > deadline:
+                self._log_attempt(item, "超时", f"已尝试轨号 {candidates[:8]}")
+                break
+            if index in bitmap_indexes:
+                continue
             try:
-                text = client.fetch_subtitle(item.remote_id, source_id, index)
+                text = client.fetch_subtitle_index(item.remote_id, source_id, index)
             except MediaServerError as exc:
                 if "鉴权" in str(exc):
                     raise
+                self._log_attempt(item, f"轨号 {index}", f"失败：{exc}")
                 continue
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                self._log_attempt(item, f"轨号 {index}", f"失败：{exc}")
                 continue
-            if _looks_like_subtitle(text):
+            if text:
                 item.remote_sub_index = index
+                self._remember_subtitle(key, index, text)
+                self._log_attempt(item, f"轨号 {index}", f"成功（{len(text)} 字）")
                 return text
+            self._log_attempt(item, f"轨号 {index}", "没有返回文本")
+
+        if bitmap_indexes and not any(s["text"] for s in streams):
+            self._log_attempt(
+                item,
+                "结论",
+                "服务器上只有图片字幕（PGS / VobSub），无法转成文本",
+            )
+        with self._lock:
+            self._sub_fail_at[key] = time.time()
+        return ""
+
+    # ------------------------------------------------------------ 字幕诊断
+    def _log_attempt(self, item: MediaItem, step: str, detail: str) -> None:
+        title = getattr(item, "title", "") or getattr(item, "remote_id", "")
+        with self._lock:
+            self._sub_attempts.append(
+                {"title": title, "step": step, "detail": detail, "ts": time.time()}
+            )
+            if len(self._sub_attempts) > 40:
+                del self._sub_attempts[:-40]
+
+    def _remember_subtitle(self, key: str, index: int, text: str) -> None:
+        with self._lock:
+            self._sub_cache[key] = (index, text)
+            while len(self._sub_cache) > _SUB_CACHE_SIZE:
+                self._sub_cache.pop(next(iter(self._sub_cache)))
+            self._sub_fail_at.pop(key, None)
+
+    def subtitle_report(self) -> dict:
+        """给「字幕诊断」用的抓取记录。"""
 
         with self._lock:
-            self._sub_probe_failed.add(item.remote_id)
-        return ""
+            return {
+                "enabled": self.enabled,
+                "cached": [
+                    {"item": key, "index": value[0], "chars": len(value[1])}
+                    for key, value in self._sub_cache.items()
+                ],
+                "attempts": list(self._sub_attempts[-12:]),
+            }
 
 
 def _looks_like_subtitle(text: str) -> bool:
@@ -555,6 +814,38 @@ def _looks_like_subtitle(text: str) -> bool:
         return False
     head = text[:4000]
     return "-->" in head or "[Script Info]" in head or "WEBVTT" in head
+
+
+def _is_text_codec(codec: str, stream: dict) -> bool:
+    """判断字幕轨是不是文本（不同服务器对 codec 的叫法不一致）。"""
+
+    if stream.get("IsTextSubtitleStream"):
+        return True
+    raw = (codec or "").lower()
+    if raw in TEXT_SUBTITLE_CODECS:
+        return True
+    # S_TEXT/UTF8、text/subrip、subrip(srt) 之类变体
+    return any(token in raw for token in ("subrip", "srt", "ass", "ssa", "vtt", "text/webvtt", "s_text"))
+
+
+def _rank_streams(streams: list[dict]) -> list[dict]:
+    """字幕轨排序：中文优先、文本优先、默认轨优先、forced 靠后。"""
+
+    def score(stream: dict) -> tuple:
+        text_rank = 0 if stream.get("text") else 1
+        language = str(stream.get("language") or "").lower()
+        title = str(stream.get("title") or "").lower()
+        lang_rank = 0 if language in _ZH_LANG_TOKENS else 1
+        title_rank = (
+            0
+            if any(token in title for token in ("中", "简", "繁", "chi", "chs", "cht"))
+            else 1
+        )
+        default_rank = 0 if stream.get("default") else 1
+        forced_rank = 1 if stream.get("forced") else 0
+        return (text_rank, lang_rank, title_rank, default_rank, forced_rank)
+
+    return sorted(streams, key=score)
 
 
 def _norm_title(title: str) -> str:
