@@ -22,6 +22,8 @@
     video: $("video"),
     placeholder: $("placeholder"),
     subtitleLayer: $("subtitleLayer"),
+    subtitleText: $("subtitleText"),
+    subStatus: $("subStatus"),
     thinking: $("thinking"),
     remuxBar: $("remuxBar"),
     remuxPlay: $("remuxPlay"),
@@ -73,9 +75,12 @@
     subTimer: null,
     subTries: 0,
     localFile: null,
-    localSubUrl: "",
     subWorker: null,
     subJob: 0,
+    cues: [],
+    cuesName: "",
+    cueActive: "",
+    cueTimer: null,
     localUrl: "",
     ext: { running: false, base: 0, startedAt: 0 },
     danmakuQueue: [],
@@ -249,7 +254,11 @@
       state.localFile = file;
       await attach(info, { src: state.localUrl, autoplay: true, file });
       el.btnSubtitle.hidden = false;
-      toast("本地文件模式：正在从影片里提取内嵌字幕，没有的话可以点「加载字幕」手动选。", false, 6000);
+      toast(
+        "本地文件模式：浏览器正在扫描这个 MKV 的字幕轨，大文件可能要几十秒，看左上角进度。",
+        false,
+        7000
+      );
     } catch (err) {
       toast(`打开本地文件失败：${err.message}`, true);
     }
@@ -366,6 +375,7 @@
     el.btnRefetch.hidden = Boolean(info.has_sub);
     el.subtitleTip.hidden = true;
     el.subtitleTip.innerHTML = "";
+    setSubStatus("");
     el.placeholder.hidden = true;
     el.externalPanel.hidden = true;
     el.remuxBar.hidden = true;
@@ -393,72 +403,281 @@
 
     await primeHistory();
     startTimers();
+    startSubtitleRender();
     if (info.source === "local") {
       // 本地文件：服务器看不到它，只能让浏览器自己把字幕轨抽出来
       const file = state.localFile || localFile;
       if (file) extractLocalSubtitles(file);
-      else setSubtitleStatus("刷新后浏览器拿不到本地文件了，请重新选择文件或手动加载字幕。");
-    } else if (!info.has_sub) {
+      else setSubStatus("刷新后浏览器拿不到本地文件了，请重新选择文件。", "warn");
+    } else if (info.has_sub) {
+      await fetchCues(info);
+    } else {
+      setSubStatus("这场还没字幕，正在后台抓…", "busy");
       api(`/api/session/${info.id}/fetch-subtitle`, { method: "POST" }).catch(() => {});
       startSubtitleWatchdog(info.id);
     }
   }
 
+  // ------------------------------------------------------------ 字幕（页面自绘）
+  // 不依赖 <video> 里的 <track>：浏览器对内嵌字幕轨的支持很有限，MKV 的轨更是
+  // 完全不认。拿到时间轴以后自己往 DOM 上画，能不能看见就不再靠运气了。
+  function setSubStatus(text, mode) {
+    if (!el.subStatus) return;
+    if (!text) {
+      el.subStatus.hidden = true;
+      el.subStatus.textContent = "";
+      el.subStatus.className = "sub-status";
+      return;
+    }
+    el.subStatus.textContent = text;
+    el.subStatus.className = "sub-status" + (mode ? ` ${mode}` : "");
+    el.subStatus.hidden = false;
+  }
+
+  function setCues(cues, name) {
+    const list = [];
+    for (const cue of Array.isArray(cues) ? cues : []) {
+      const start = Number(cue && cue.s);
+      const end = Number(cue && cue.e);
+      const text = cue && cue.t ? String(cue.t).trim() : "";
+      if (!text || !Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+      list.push({ s: start, e: end, t: text });
+    }
+    list.sort((a, b) => a.s - b.s);
+    state.cues = list;
+    state.cuesName = name || "";
+    state.cueActive = "";
+    if (el.subtitleText) el.subtitleText.textContent = "";
+    return list.length;
+  }
+
+  function clearCues() {
+    return setCues([], "");
+  }
+
+  /** 边扫边显示：Worker 每凑够一批台词就先送过来，不用等整部片子扫完。 */
+  function appendCues(cues) {
+    const list = [];
+    for (const cue of Array.isArray(cues) ? cues : []) {
+      const start = Number(cue && cue.s);
+      const end = Number(cue && cue.e);
+      const text = cue && cue.t ? String(cue.t).trim() : "";
+      if (!text || !Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+      list.push({ s: start, e: end, t: text });
+    }
+    if (!list.length) return state.cues.length;
+    const last = state.cues[state.cues.length - 1];
+    if (last && list[0].s < last.s) {
+      state.cues = state.cues.concat(list).sort((a, b) => a.s - b.s);
+    } else {
+      state.cues = state.cues.concat(list);
+    }
+    state.cueActive = "";
+    return state.cues.length;
+  }
+
+  /** 二分 + 扫描：取出此刻该显示的台词（两条重叠时都显示）。 */
+  function cueTextAt(seconds) {
+    const cues = state.cues;
+    if (!cues.length) return "";
+    const t = Number(seconds) || 0;
+    let lo = 0;
+    let hi = cues.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cues[mid].e <= t) lo = mid + 1;
+      else hi = mid;
+    }
+    let text = "";
+    for (let i = lo; i < cues.length; i += 1) {
+      const cue = cues[i];
+      if (cue.s > t + 0.001) break;
+      if (cue.e <= t) continue;
+      text = text ? `${text}\n${cue.t}` : cue.t;
+    }
+    return text;
+  }
+
+  function renderSubtitleFrame() {
+    const session = state.session;
+    if (!session || session.source === "external") return;
+    const text = cueTextAt(getPosition());
+    if (text !== state.cueActive) {
+      state.cueActive = text;
+      if (el.subtitleText) el.subtitleText.textContent = text;
+    }
+  }
+
+  // 用定时器而不是 requestAnimationFrame：字幕 5 帧/秒足够，
+  // 但 rAF 在后台标签页会被完全暂停，切走再切回来字幕会停在老台词上。
+  function startSubtitleRender() {
+    if (state.cueTimer) return;
+    state.cueTimer = setInterval(renderSubtitleFrame, 180);
+    renderSubtitleFrame();
+  }
+
+  function stopSubtitleRender() {
+    if (state.cueTimer) clearInterval(state.cueTimer);
+    state.cueTimer = null;
+    state.cueActive = "";
+    if (el.subtitleText) el.subtitleText.textContent = "";
+  }
+
+  /** 从服务器拉时间轴（NAS 片源 / 媒体服务器片源走这条）。 */
+  async function fetchCues(session) {
+    if (!session || session.source === "external") return 0;
+    try {
+      const data = await api(`/api/session/${session.id}/cues`);
+      const count = setCues(data.cues, data.name);
+      if (count) setSubStatus(`字幕 ${count} 条 · ${data.name || "已加载"}`, "ok");
+      return count;
+    } catch (err) {
+      return 0;
+    }
+  }
+
   // ------------------------------------------------------------ 本地文件字幕
-  /** 浏览器里解析 MKV/MP4 的内嵌字幕（Web Worker，不占用页面线程）。 */
-  function getSubWorker() {
+  /** 用 fetch + Blob 造 Worker：路径 404、MIME 不对都不会静默失败。 */
+  function buildWorker(url) {
+    return new Promise((resolve) => {
+      let worker;
+      try {
+        worker = new Worker(url);
+      } catch (err) {
+        resolve(null);
+        return;
+      }
+      let settled = false;
+      const timer = setTimeout(() => finish(false), 6000);
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+        if (!ok) {
+          try {
+            worker.terminate();
+          } catch (err) {
+            /* ignore */
+          }
+          resolve(null);
+          return;
+        }
+        worker.onmessage = onSubWorkerMessage;
+        worker.onerror = onWorkerCrash;
+        resolve(worker);
+      };
+      const onMessage = (event) => {
+        if (event.data && event.data.type === "pong") finish(true);
+      };
+      const onError = () => finish(false);
+      worker.addEventListener("message", onMessage);
+      worker.addEventListener("error", onError);
+      try {
+        worker.postMessage({ type: "ping" });
+      } catch (err) {
+        finish(false);
+      }
+    });
+  }
+
+  async function getSubWorker() {
     if (state.subWorker) return state.subWorker;
     if (typeof Worker === "undefined") return null;
+    const candidates = [];
     try {
-      state.subWorker = new Worker("/static/subtitle-worker.js");
+      const response = await fetch(`/static/subtitle-worker.js?v=${Date.now()}`, {
+        cache: "no-cache",
+      });
+      if (response.ok) {
+        const code = await response.text();
+        if (code.length > 2000) {
+          candidates.push(
+            URL.createObjectURL(new Blob([code], { type: "text/javascript" }))
+          );
+        }
+      }
     } catch (err) {
-      return null;
+      /* 交给下面的直连兜底 */
     }
-    state.subWorker.onmessage = onSubWorkerMessage;
-    state.subWorker.onerror = () => {
-      setSubtitleStatus("字幕提取线程挂了，请手动加载字幕文件。");
-    };
-    return state.subWorker;
+    candidates.push("/static/subtitle-worker.js");
+    for (const url of candidates) {
+      const worker = await buildWorker(url);
+      if (worker) {
+        state.subWorker = worker;
+        return worker;
+      }
+    }
+    return null;
+  }
+
+  function onWorkerCrash(event) {
+    if (event && event.preventDefault) event.preventDefault();
+    try {
+      if (state.subWorker) state.subWorker.terminate();
+    } catch (err) {
+      /* ignore */
+    }
+    state.subWorker = null;
+    setSubStatus("字幕提取线程出错了，可以点「加载字幕」手动选文件。", "warn");
   }
 
   function cancelLocalSubtitleJob() {
     state.subJob += 1;
-    if (state.localSubUrl) {
-      URL.revokeObjectURL(state.localSubUrl);
-      state.localSubUrl = "";
+    if (state.subWorker) {
+      try {
+        state.subWorker.postMessage({ type: "cancel" });
+      } catch (err) {
+        /* Worker 已经没了就算了 */
+      }
     }
+    clearCues();
   }
 
-  function extractLocalSubtitles(file) {
+  async function extractLocalSubtitles(file) {
     const session = state.session;
     if (!session || !file) return;
-    const worker = getSubWorker();
-    if (!worker) {
-      setSubtitleStatus("这个浏览器不支持 Web Worker，没法自动提取内嵌字幕，请点「加载字幕」手动选文件。");
-      return;
-    }
     state.subJob += 1;
     const jobId = state.subJob;
-    setSubtitleStatus(`正在从「${file.name}」里提取字幕…`);
+    clearCues();
+    setSubStatus("正在打开影片、解析容器…", "busy");
+    const worker = await getSubWorker();
+    if (!worker) {
+      setSubStatus("这个浏览器没法在后台解析影片，请点「加载字幕」手动选 srt/ass。", "warn");
+      return;
+    }
+    if (jobId !== state.subJob || state.session !== session) return;
     try {
       worker.postMessage({ type: "extract", id: jobId, file });
     } catch (err) {
-      setSubtitleStatus(`字幕提取失败：${err.message}`);
+      setSubStatus(`字幕提取失败：${err.message}`, "warn");
     }
   }
 
   function onSubWorkerMessage(event) {
     const data = event.data || {};
+    if (data.type === "pong") return;
     if (data.id !== state.subJob) return; // 上一部片子的结果，丢掉
     const session = state.session;
     if (!session) return;
     if (data.type === "progress") {
-      if (session.has_sub) return;
-      setSubtitleStatus(`正在从影片里提取字幕… ${data.percent || 0}%`);
+      const stage =
+        data.stage === "open" ? "打开文件" : data.stage === "tracks" ? "读取轨道" : "扫描分块";
+      const stats = data.stats || {};
+      const read = stats.bytes > 0 ? ` · 已读 ${Math.round(stats.bytes / 1048576)} MB` : "";
+      const percent = Math.max(0, Math.min(100, Math.round(data.percent || 0)));
+      const got = data.cues > 0 ? ` · 已找到 ${data.cues} 条` : "";
+      setSubStatus(`提取字幕：${stage} ${percent}%${read}${got}`, "busy");
+      return;
+    }
+    if (data.type === "cues") {
+      const total = appendCues(data.cues);
+      if (total) setSubStatus(`提取字幕：已找到 ${total} 条，可以边看边等`, "busy");
       return;
     }
     if (data.type === "error") {
-      setSubtitleStatus(`字幕提取失败：${data.message}`);
+      setSubStatus(`字幕提取失败：${data.message}`, "warn");
       return;
     }
     if (data.type === "done") applyLocalCues(session, data);
@@ -466,48 +685,44 @@
 
   async function applyLocalCues(session, data) {
     const cues = data.cues || [];
-    const tracks = (data.tracks || []).map((track) =>
-      `${track.codec || "?"}${track.language ? "/" + track.language : ""}${
-        track.bitmap ? "（图片字幕）" : ""
-      }`
+    const tracks = (data.tracks || []).map(
+      (track) =>
+        `${track.codec || "?"}${track.language ? "/" + track.language : ""}${
+          track.bitmap ? "（图片字幕）" : ""
+        }`
     );
     if (!cues.length) {
+      // 边扫边送过来的那批也算数，别让已经能看到的字幕被清空
+      if (state.cues.length) {
+        setSubStatus(`提取中断，已抓到 ${state.cues.length} 条字幕`, "warn");
+        return;
+      }
+      setSubStatus("影片里没找到可读的文本字幕", "warn");
       const lines = [data.reason || "没有从影片里提取到文本字幕"];
       if (tracks.length) lines.push("检测到的字幕轨：" + tracks.join("、"));
-      lines.push("可以点「加载字幕」手动选一个 srt / ass 文件。");
-      el.subtitleTip.innerHTML = lines.map((line) => `<div>${escapeHtml(line)}</div>`).join("");
-      el.subtitleTip.hidden = false;
+      lines.push("可以点「加载字幕」手动选一个 srt / ass 文件（字幕站下载的那种）。");
+      renderSubtitleTip(lines);
       return;
     }
-    const srt = cuesToSrt(cues);
+    const count = setCues(cues);
+    session.has_sub = true;
+    session.subtitle = `内嵌字幕（${count} 条）`;
+    el.nowMeta.textContent = metaLine(session);
+    el.btnSubInfo.hidden = true;
+    el.btnRefetch.hidden = true;
+    el.btnSubtitle.hidden = false;
+    const cost = data.elapsed ? ` · 解析 ${(data.elapsed / 1000).toFixed(1)} 秒` : "";
+    setSubStatus(`字幕已就位 · ${count} 条${cost}`, "ok");
+    // 顺手回传给服务器，AI 也就能读到台词了
     try {
       const result = await api(`/api/session/${session.id}/subtitle`, {
         method: "POST",
-        body: { text: srt, name: `${session.title || "本地影片"}.内嵌字幕.srt` },
+        body: { text: cuesToSrt(cues), name: `${session.title || "本地影片"}.内嵌字幕.srt` },
       });
-      if (result.ok) {
-        session.has_sub = true;
-        session.subtitle = `内嵌字幕（${result.count} 条）`;
-        setupTrack(state.baseOffset);
-        el.nowMeta.textContent = metaLine(session);
-        el.btnSubInfo.hidden = true;
-        el.btnRefetch.hidden = true;
-        setSubtitleStatus("");
-        toast(`已从影片里提取 ${result.count} 条字幕，AI 现在能读台词了。`, false, 6000);
-        return;
-      }
+      toast(`已从影片里提取 ${result.count || count} 条字幕，AI 现在能读台词了。`, false, 6000);
     } catch (err) {
-      /* 服务器连不上时退回本地 blob 显示 */
+      toast(`字幕已经在网页里显示了，但没能回传给 AI（${err.message}）。`, true, 8000);
     }
-    state.localSubUrl = URL.createObjectURL(
-      new Blob([cuesToVtt(cues)], { type: "text/vtt;charset=utf-8" })
-    );
-    session.has_sub = true;
-    session.subtitle = `内嵌字幕（${cues.length} 条）`;
-    setupTrack(state.baseOffset);
-    el.nowMeta.textContent = metaLine(session);
-    setSubtitleStatus("");
-    toast(`已提取 ${cues.length} 条字幕（只在本地显示，AI 暂时读不到）。`, false, 6000);
   }
 
   function pad3(value) {
@@ -525,25 +740,11 @@
     )},${pad3(total % 1000)}`;
   }
 
-  function clockVtt(seconds) {
-    return clockSrt(seconds).replace(",", ".");
-  }
-
   function cuesToSrt(cues) {
     const lines = [];
     cues.forEach((cue, index) => {
       lines.push(String(index + 1));
       lines.push(`${clockSrt(cue.s)} --> ${clockSrt(cue.e)}`);
-      lines.push(cue.t);
-      lines.push("");
-    });
-    return lines.join("\n");
-  }
-
-  function cuesToVtt(cues) {
-    const lines = ["WEBVTT", ""];
-    cues.forEach((cue) => {
-      lines.push(`${clockVtt(cue.s)} --> ${clockVtt(cue.e)}`);
       lines.push(cue.t);
       lines.push("");
     });
@@ -568,16 +769,16 @@
       try {
         const info = await api(`/api/session/${session.id}`);
         if (info.has_sub) {
-          applySubtitle(session, info);
+          await applySubtitle(session, info);
           stopSubtitleWatchdog();
           return;
         }
-        if (info.subtitle_note) setSubtitleStatus(`字幕：${info.subtitle_note}`);
+        if (info.subtitle_note) setSubStatus(`字幕：${info.subtitle_note}`, "busy");
       } catch (err) {
         /* 网络抖动就继续等 */
       }
       if (state.subTries >= 25) {
-        setSubtitleStatus("");
+        setSubStatus("没抓到这个片子的字幕，点「字幕诊断」看原因。", "warn");
         showSubtitleInfo(true);
         return;
       }
@@ -596,23 +797,24 @@
   function applySubtitle(session, info) {
     session.has_sub = true;
     session.subtitle = info.subtitle || "媒体服务器字幕";
-    setupTrack(state.baseOffset);
     el.nowMeta.textContent = metaLine(session);
     el.btnSubInfo.hidden = true;
     el.btnRefetch.hidden = true;
-    el.subtitleTip.hidden = true;
-    el.subtitleTip.innerHTML = "";
+    renderSubtitleTip([]);
     toast(`字幕已加载：${session.subtitle}`);
+    return fetchCues(session).then((count) => {
+      if (!count) setSubStatus("服务器有字幕，但网页没取到时间轴，点「字幕诊断」看看。", "warn");
+    });
+  }
+
+  function renderSubtitleTip(lines) {
+    const items = (lines || []).filter(Boolean);
+    el.subtitleTip.innerHTML = items.map((line) => `<div>${escapeHtml(line)}</div>`).join("");
+    el.subtitleTip.hidden = !items.length;
   }
 
   function setSubtitleStatus(text) {
-    if (!text) {
-      el.subtitleTip.hidden = true;
-      el.subtitleTip.innerHTML = "";
-      return;
-    }
-    el.subtitleTip.innerHTML = `<div>${escapeHtml(text)}</div>`;
-    el.subtitleTip.hidden = false;
+    renderSubtitleTip(text ? [text] : []);
   }
 
   /** 字幕诊断：把「为什么没有字幕」说清楚，别让人瞎猜。 */
@@ -622,7 +824,7 @@
     try {
       const info = await api(`/api/session/${session.id}/subtitle-info`);
       if (info.has_sub) {
-        applySubtitle(session, info);
+        await applySubtitle(session, info);
         return;
       }
       const lines = [];
@@ -652,8 +854,10 @@
       }
       if (info.note) lines.push(`状态：${info.note}`);
       if (info.item?.remote) lines.push("片源来自媒体服务器，AstrBot 不一定能读到原始 MKV 文件。");
-      el.subtitleTip.innerHTML = lines.map((line) => `<div>${escapeHtml(line)}</div>`).join("");
-      el.subtitleTip.hidden = !lines.length;
+      if (session.source === "local") {
+        lines.push("本地文件只在浏览器里解析，服务器看不到它；字幕条数看左上角状态。");
+      }
+      renderSubtitleTip(lines);
     } catch (err) {
       if (!auto) toast(`字幕诊断失败：${err.message}`, true);
     }
@@ -665,7 +869,7 @@
     if (!session) return;
     try {
       await api(`/api/session/${session.id}/fetch-subtitle?force=1`, { method: "POST" });
-      setSubtitleStatus("正在重新获取字幕…");
+      setSubStatus("正在重新获取字幕…", "busy");
       startSubtitleWatchdog(session.id);
     } catch (err) {
       toast(`重新获取失败：${err.message}`, true);
@@ -682,33 +886,6 @@
     el.video.poster = info.poster || "";
     el.remuxBar.hidden = info.playback !== "remux";
     el.remuxPlay.textContent = "▶";
-    if (info.has_sub) setupTrack(0);
-  }
-
-  function setupTrack(offset) {
-    const session = state.session;
-    if (!session) return;
-    for (const track of Array.from(el.video.querySelectorAll("track"))) track.remove();
-    if (!session.has_sub) return;
-    const track = document.createElement("track");
-    track.kind = "subtitles";
-    track.label = "字幕";
-    track.srclang = "zh";
-    track.default = true;
-    track.src = state.localSubUrl
-      ? state.localSubUrl
-      : `/api/session/${session.id}/subtitles.vtt?offset=${offset || 0}&v=${Date.now()}`;
-    track.addEventListener("load", () => {
-      const list = el.video.textTracks;
-      if (list && list.length) list[0].mode = "showing";
-    });
-    el.video.appendChild(track);
-    try {
-      const list = el.video.textTracks;
-      if (list.length) list[0].mode = "showing";
-    } catch (err) {
-      /* 轨道还没加载好，load 事件里再设一次 */
-    }
   }
 
   function maybeAutoplay(enabled) {
@@ -739,6 +916,8 @@
 
   function resetMedia() {
     cancelLocalSubtitleJob();
+    stopSubtitleRender();
+    setSubStatus("");
     try {
       el.video.pause();
     } catch (err) {
@@ -828,7 +1007,6 @@
     state.baseOffset = target;
     el.video.src = `/api/stream/${state.session.id}?t=${target}`;
     el.video.load();
-    if (state.session.has_sub) setupTrack(target);
     el.video.play().catch(() => {});
   }
 
@@ -848,6 +1026,7 @@
     if (state.clockTimer) clearInterval(state.clockTimer);
     state.tickTimer = state.pollTimer = state.clockTimer = null;
     stopSubtitleWatchdog();
+    stopSubtitleRender();
   }
 
   async function tick() {
@@ -1023,6 +1202,7 @@
     }
     el.nowTitle.textContent = "还没有开始";
     el.nowMeta.textContent = "—";
+    renderSubtitleTip([]);
     el.btnEnd.hidden = true;
     el.btnSubtitle.hidden = true;
     el.externalPanel.hidden = true;
@@ -1055,9 +1235,16 @@
       if (result.ok) {
         state.session.has_sub = true;
         state.session.subtitle = file.name;
-        setupTrack(state.baseOffset);
         el.nowMeta.textContent = metaLine(state.session);
-        toast(`字幕已加载（${result.count} 条），AI 现在能看懂台词了。`);
+        const count = await fetchCues(state.session);
+        if (count) {
+          el.btnSubInfo.hidden = true;
+          el.btnRefetch.hidden = true;
+          setSubStatus(`字幕 ${count} 条 · ${file.name}`, "ok");
+          toast(`字幕已加载（${count} 条），AI 现在能看懂台词了。`);
+        } else {
+          toast("字幕文件解析出来了，但网页没取到时间轴，点「字幕诊断」看看。", true);
+        }
       } else {
         toast("字幕解析失败，换一个 srt/ass 文件试试。", true);
       }

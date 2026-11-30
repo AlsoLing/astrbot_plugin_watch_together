@@ -432,11 +432,73 @@ input {
   font-size: 11.5px;
 }
 
-/* 字幕式弹幕 */
+/* 字幕（页面自己画，不依赖 <video> 的 track） */
+.subtitle-text {
+  position: absolute;
+  left: 50%;
+  bottom: max(9%, 52px);
+  transform: translateX(-50%);
+  width: min(92%, 1180px);
+  text-align: center;
+  white-space: pre-line;
+  pointer-events: none;
+  z-index: 6;
+  font-size: clamp(15px, 2.2vw, 30px);
+  line-height: 1.4;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: #fff;
+  text-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.95),
+    1px 1px 0 #000,
+    -1px 1px 0 #000,
+    1px -1px 0 #000,
+    -1px -1px 0 #000,
+    0 0 3px #000;
+}
+
+/* 字幕状态条：提取进度、条数、失败原因都放这儿，别再让人瞎猜 */
+.sub-status {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  z-index: 7;
+  max-width: min(70%, 520px);
+  padding: 6px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: rgba(8, 10, 15, 0.78);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+  pointer-events: none;
+  backdrop-filter: blur(4px);
+}
+
+.sub-status[hidden] {
+  display: none;
+}
+
+.sub-status.ok {
+  color: #9fe0a8;
+  border-color: rgba(120, 220, 140, 0.35);
+}
+
+.sub-status.busy {
+  color: #ffd79a;
+  border-color: rgba(255, 200, 90, 0.32);
+}
+
+.sub-status.warn {
+  color: #ffb3a7;
+  border-color: rgba(255, 120, 100, 0.35);
+}
+
+/* 字幕式弹幕：抬到字幕上方 */
 .subtitle-layer {
   position: absolute;
   left: 50%;
-  bottom: 74px;
+  bottom: 21%;
   transform: translateX(-50%);
   width: min(86%, 780px);
   display: flex;
@@ -970,8 +1032,13 @@ input[type="range"] {
   }
 
   .subtitle-layer {
-    bottom: 60px;
+    bottom: 26%;
     width: 92%;
+  }
+
+  .subtitle-text {
+    bottom: 5%;
+    width: 94%;
   }
 
   .danmaku {

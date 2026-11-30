@@ -103,13 +103,14 @@ LivingMemoryClient = _living_mod.LivingMemoryClient
 PersonaBridge = _persona_mod.PersonaBridge
 PlayerWatcher = _players_mod.PlayerWatcher
 format_timestamp = _subtitles_mod.format_timestamp
+cues_in_window = _subtitles_mod.cues_in_window
 find_local_subtitle = _media_mod.find_local_subtitle
 decode_subtitle_bytes = _subtitles_mod.decode_subtitle_bytes
 native_extract = getattr(_native_mod, "extract", None) if _native_mod else None
 native_probe = getattr(_native_mod, "probe", None) if _native_mod else None
 
 PLUGIN_NAME = "astrbot_plugin_watch_together"
-PLUGIN_VERSION = "1.5.0"
+PLUGIN_VERSION = "1.6.0"
 
 # Dashboard 可视化视图用的辅助模块（老版本 AstrBot 可能没有）
 try:
@@ -558,6 +559,12 @@ class WatchTogetherPlugin(Star):
                 "没检测到可读的字幕轨。可能是硬字幕、字幕名字对不上，或者文件在 NAS 上"
                 "但 AstrBot 容器里看不到；可以点「加载字幕」手动传一份 srt/ass。"
             )
+        if getattr(session, "source", "") == "local":
+            info["hint"] = (
+                "「打开电脑本地文件」模式下，影片只在浏览器里，AstrBot 看不到这个文件。"
+                "字幕由网页自己解析，条数和进度看网页左上角的状态条；"
+                "解析成功后网页会自动把字幕回传给我，那时我就能读台词了。"
+            )
         return info
 
     # ------------------------------------------------------------------ 长期记忆
@@ -829,6 +836,9 @@ class WatchTogetherPlugin(Star):
         if lowered in ("人格", "persona", "人设"):
             yield event.plain_result(await self._persona_report(event))
             return
+        if lowered in ("字幕", "字幕状态", "台词", "subtitle", "sub"):
+            yield event.plain_result(self._subtitle_report(event))
+            return
         if lowered in ("列表", "list", "片库", ""):
             yield event.plain_result(await self._render_library())
             return
@@ -840,6 +850,7 @@ class WatchTogetherPlugin(Star):
                 "/观影 片名关键字 —— 搜索并点播\n"
                 "/观影 状态 —— 看当前进度\n"
                 "/观影 人格 —— 看看观影时用的是谁的人格\n"
+                "/观影 字幕 —— 我到底能不能看到台词\n"
                 "/观影 停止 —— 结束本次观影\n\n"
                 "在电脑浏览器打开观影室地址就能看电影；"
                 "看电影时直接在这里说话，我会接着剧情跟你聊。"
@@ -931,11 +942,45 @@ class WatchTogetherPlugin(Star):
         lines = [
             f"🎬 《{session.title}》",
             f"进度：{format_timestamp(session.position, True)} · {state}",
-            f"字幕：{session.subtitle_name or '无'} · 已记录 {len(session.comments)} 条",
+            f"字幕：{session.subtitle_name or '无'}（{len(session.cues)} 条）· 已记录 {len(session.comments)} 条",
             f"人格：{session.persona_name or self._persona_name_hint()}",
             f"网页：{self._page_url(session.id)}",
         ]
         yield event.plain_result("\n".join(lines))
+
+    def _subtitle_report(self, event: AstrMessageEvent) -> str:
+        """回答"你到底能不能看见字幕"：给出真实条数和接下来会读到的台词。"""
+
+        session = self.engine.active_for_umo(event.unified_msg_origin)
+        if session is None:
+            return "现在没有正在看的电影。发送 /观影 挑一部？"
+        lines = [f"📝 《{session.title}》的字幕"]
+        if not session.cues:
+            lines.append("我这边一条台词都没拿到，现在只能看画面猜剧情。")
+            note = (session.subtitle_note or "").strip()
+            if note:
+                lines.append(f"后台状态：{note}")
+            if getattr(session, "source", "") == "local":
+                lines.append(
+                    "你现在是「打开电脑本地文件」模式：文件只在浏览器里，我读不到。"
+                    "网页会把抽出来的字幕回传给我，等网页左上角显示「字幕已就位」再发一次这个指令。"
+                )
+            else:
+                lines.append("可以在网页里点「字幕诊断」，或者点「加载字幕」拖一个 srt/ass 进去。")
+            return "\n".join(lines)
+        lines.append(f"来源：{session.subtitle_name or '文本字幕'} · 共 {len(session.cues)} 条")
+        around = cues_in_window(
+            session.cues, max(0.0, session.position - 2), session.position + 90
+        )
+        if around:
+            lines.append("接下来这一段我会读到的台词：")
+            for cue in around[:8]:
+                lines.append(f"[{format_timestamp(cue.start)}] {cue.text}")
+        else:
+            first = session.cues[0]
+            lines.append(f"第一条台词：[{format_timestamp(first.start)}] {first.text}")
+        lines.append("这些台词会跟着进度作为上下文发给我，所以我能接着剧情说话。")
+        return "\n".join(lines)
 
     def _persona_name_hint(self) -> str:
         status = self._persona.status()

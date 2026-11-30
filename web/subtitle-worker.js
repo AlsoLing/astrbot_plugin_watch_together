@@ -10,7 +10,9 @@
  * 不支持（那是图片，只能 OCR）：
  *   - PGS / VobSub / DVB 位图字幕。
  *
- * 读文件的方式是 Blob.slice：只读需要的字节，视频数据基本跳过。
+ * 读文件的方式是 Blob.slice：只读需要的字节，视频数据靠"跳过 payload"略过。
+ * 小读会顺手多读几 KB（READ_AHEAD）——MKV 里相邻块头常常只隔几百字节，
+ * 这样能把几百万次 slice 往返压到十万量级。
  */
 "use strict";
 
@@ -18,7 +20,11 @@ const MAX_CUES = 200000;
 const MAX_TRACKS_BYTES = 4 * 1024 * 1024;
 const MAX_MOOV_BYTES = 64 * 1024 * 1024;
 const MAX_SAMPLE_BYTES = 4 * 1024 * 1024;
+const MAX_BLOCK_BYTES = 4 * 1024 * 1024;
 const DEFAULT_CUE_MS = 4000;
+const MAX_CUE_MS = 8000;
+const MIN_CUE_MS = 450;
+const READ_AHEAD = 8 * 1024;
 
 const ID = {
   EBML: 0x1a45dfa3,
@@ -56,20 +62,62 @@ const ZH_LANGS = new Set([
 
 const decoder = new TextDecoder("utf-8");
 
+/** Worker 里被 cancel 时置位，长循环靠它退出。 */
+let cancelled = false;
+
 // ---------------------------------------------------------------- 字节工具
 
 class FileSource {
   constructor(file) {
     this.file = file;
     this.size = file.size || 0;
+    this.cache = new Uint8Array(0);
+    this.cacheStart = 0;
+    this.reads = 0;
+    this.bytes = 0;
+  }
+
+  _clamp(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number) || number <= 0) return 0;
+    return Math.min(this.size, Math.floor(number));
+  }
+
+  async _load(start, length) {
+    if (length <= 0) return new Uint8Array(0);
+    this.reads += 1;
+    this.bytes += length;
+    const buffer = await this.file.slice(start, start + length).arrayBuffer();
+    return new Uint8Array(buffer);
   }
 
   async read(offset, length) {
-    const start = Math.max(0, Math.min(Number(offset) || 0, this.size));
-    const stop = Math.max(start, Math.min(this.size, start + (Number(length) || 0)));
+    const start = this._clamp(offset);
+    const stop = Math.min(this.size, start + Math.max(0, Math.floor(Number(length) || 0)));
     if (stop <= start) return new Uint8Array(0);
-    const buffer = await this.file.slice(start, stop).arrayBuffer();
-    return new Uint8Array(buffer);
+
+    const cacheEnd = this.cacheStart + this.cache.length;
+    if (this.cache.length && start >= this.cacheStart && stop <= cacheEnd) {
+      return this.cache.subarray(start - this.cacheStart, stop - this.cacheStart);
+    }
+
+    const wanted = stop - start;
+    // 小块读（元素头 / 轨道号）顺手多读几 KB，后续十来个块头就不用再往返一次。
+    if (wanted <= 64) {
+      const gap = start - cacheEnd;
+      if (gap >= 0 && gap <= READ_AHEAD * 8) {
+        const ahead = Math.min(this.size, stop + READ_AHEAD);
+        const data = await this._load(start, ahead - start);
+        this.cache = data;
+        this.cacheStart = start;
+        return data.subarray(0, wanted);
+      }
+    }
+    return this._load(start, wanted);
+  }
+
+  stats() {
+    return { reads: this.reads, bytes: this.bytes };
   }
 }
 
@@ -142,28 +190,44 @@ function readVint(buf, pos) {
 
 // ---------------------------------------------------------------- 通用
 
+/**
+ * 收尾：补齐没有显式时长的字幕。
+ *
+ * MKV 的 SimpleBlock 字幕没有时长，播放器一般是"显示到下一条字幕出现"。
+ * 这里就按这个规则补，比统一给 4 秒自然得多，也不会两条字幕叠一起。
+ */
 function makeResult(cues, track, tracks, reason) {
-  const list = [];
-  let previous = null;
+  const items = [];
   for (const cue of cues) {
     if (!cue || !cue.text) continue;
-    let end = cue.endMs;
-    if (!end || end <= cue.startMs) end = cue.startMs + DEFAULT_CUE_MS;
-    if (previous && (!cue.endMs || cue.endMs <= cue.startMs)) {
-      if (cue.startMs > previous.startMs) previous.endMs = cue.startMs;
+    const explicit = cue.endMs && cue.endMs > cue.startMs;
+    let end = explicit ? Math.min(cue.endMs, cue.startMs + MAX_CUE_MS) : 0;
+    items.push({ s: cue.startMs / 1000, e: end / 1000, t: cue.text, fixed: Boolean(explicit) });
+    if (items.length >= MAX_CUES) break;
+  }
+  items.sort((a, b) => a.s - b.s);
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (!item.fixed) {
+      const next = items[i + 1];
+      const limit = item.s + MAX_CUE_MS / 1000;
+      item.e = next ? Math.min(next.s, limit + 0.5) : Math.min(item.s + DEFAULT_CUE_MS / 1000, limit);
     }
-    if (end - cue.startMs < 500) end = cue.startMs + 500;
-    if (end - cue.startMs > 10000) end = cue.startMs + 10000;
-    const item = { s: cue.startMs / 1000, e: end / 1000, t: cue.text };
-    if (previous && item.t === previous.t && Math.abs(item.s - previous.s) < 0.35) {
-      previous.e = Math.max(previous.e, item.e);
+    if (!item.e || item.e <= item.s) item.e = item.s + DEFAULT_CUE_MS / 1000;
+    if (item.e - item.s < MIN_CUE_MS / 1000) item.e = item.s + MIN_CUE_MS / 1000;
+  }
+
+  // 完全重复的相邻行合并（ASS 里同一句常被拆成多行）
+  const list = [];
+  for (const item of items) {
+    const last = list[list.length - 1];
+    if (last && last.t === item.t && Math.abs(item.s - last.s) < 0.35) {
+      last.e = Math.max(last.e, item.e);
       continue;
     }
-    list.push(item);
-    previous = item;
-    if (list.length >= MAX_CUES) break;
+    list.push({ s: Math.round(item.s * 1000) / 1000, e: Math.round(item.e * 1000) / 1000, t: item.t });
   }
-  list.sort((a, b) => a.s - b.s);
   return { cues: list, track: track || null, tracks: tracks || [], reason: reason || "" };
 }
 
@@ -216,29 +280,22 @@ async function readHeaderAt(src, pos, end) {
   };
 }
 
-async function readElement(src, header, limit) {
-  const max = Math.min(header.size < 0 ? limit : header.size, limit);
-  if (max <= 0) return new Uint8Array(0);
-  return src.read(header.start, max);
-}
-
-async function parseTracks(src, start, end, progress) {
+async function parseTracks(src, start, end) {
   const tracks = [];
   let pos = start;
-  while (pos < end) {
+  let guard = 0;
+  while (pos < end && guard < 10000) {
+    guard += 1;
     const item = await readHeaderAt(src, pos, end);
     if (!item) break;
     const bodyEnd = item.size < 0 ? end : Math.min(end, item.start + item.size);
-    if (item.id === ID.TRACK_ENTRY) {
-      if (item.size > 0 && item.size <= 65536) {
-        const data = await src.read(item.start, item.size);
-        const track = parseTrackEntry(data);
-        if (track) tracks.push(track);
-      }
+    if (item.id === ID.TRACK_ENTRY && item.size > 0 && item.size <= 65536) {
+      const data = await src.read(item.start, item.size);
+      const track = parseTrackEntry(data);
+      if (track) tracks.push(track);
     }
     if (item.size < 0) break;
     pos = bodyEnd;
-    progress?.(pos / Math.max(1, end));
   }
   return tracks;
 }
@@ -254,7 +311,9 @@ function parseTrackEntry(data) {
     forced: false,
   };
   let pos = 0;
-  while (pos < data.length) {
+  let guard = 0;
+  while (pos < data.length && guard < 200) {
+    guard += 1;
     const id = readId(data, pos);
     if (!id) break;
     const size = readVint(data, pos + id.len);
@@ -289,13 +348,90 @@ function parseBlockHeader(buf) {
   let relative = (readU8(buf, pos) << 8) | readU8(buf, pos + 1);
   if (relative & 0x8000) relative -= 0x10000;
   const flags = readU8(buf, pos + 2);
-  return { track: track.value, relative, lacing: (flags >> 1) & 0x03, offset: pos + 3 };
+  return {
+    track: track.value,
+    relative,
+    lacing: (flags >> 1) & 0x03,
+    flags,
+    offset: pos + 3,
+  };
 }
 
-async function parseCluster(src, start, end, wanted, cues, progress) {
+/**
+ * 拆连块（lacing）。mkvmerge 有时把多行字幕连成一个 Block，
+ * 不拆的话整条字幕轨会被跳过——表现就是"明明有字幕，抽出来 0 条"。
+ *
+ * 1 = Xiph（每帧长度用 0xFF 续写），2 = 固定长度，3 = EBML（长度差量编码）。
+ */
+function splitLaces(buf, start, total, lacing) {
+  if (!lacing) return [{ offset: start, length: total }];
+  if (total < 2) return [];
+  const count = readU8(buf, start) + 1;
+  if (count < 2 || count > 64) return [{ offset: start + 1, length: total - 1 }];
+  const pos0 = start + 1;
+  const limit = start + total;
+  const sizes = [];
+
+  if (lacing === 2) {
+    const each = Math.floor((limit - pos0) / count);
+    if (each <= 0) return [];
+    for (let i = 0; i < count; i += 1) sizes.push(each);
+    const frames = [];
+    for (let i = 0; i < sizes.length; i += 1) {
+      frames.push({ offset: pos0 + i * each, length: sizes[i] });
+    }
+    return frames;
+  }
+
+  let pos = pos0;
+  if (lacing === 1) {
+    for (let i = 0; i < count - 1 && pos < limit; i += 1) {
+      let size = 0;
+      let byte = 0;
+      do {
+        byte = readU8(buf, pos);
+        size += byte;
+        pos += 1;
+      } while (byte === 0xff && pos < limit);
+      sizes.push(size);
+    }
+  } else {
+    let previous = 0;
+    for (let i = 0; i < count - 1 && pos < limit; i += 1) {
+      const vint = readVint(buf, pos);
+      if (!vint) break;
+      pos += vint.len;
+      if (i === 0) {
+        previous = vint.value;
+      } else {
+        const bias = Math.pow(2, 7 * vint.len - 1) - 1;
+        previous += vint.value - bias;
+      }
+      if (previous < 0) previous = 0;
+      sizes.push(previous);
+    }
+  }
+
+  const frames = [];
+  let offset = pos;
+  for (const size of sizes) {
+    if (size <= 0) continue;
+    if (offset + size > limit) break;
+    frames.push({ offset, length: size });
+    offset += size;
+  }
+  const rest = limit - offset;
+  if (rest > 0) frames.push({ offset, length: rest });
+  return frames;
+}
+
+async function parseCluster(src, start, end, wanted, cues) {
   let pos = start;
   let clusterTime = 0;
-  while (pos < end) {
+  let guard = 0;
+  while (pos < end && guard < 200000) {
+    guard += 1;
+    if (cancelled || cues.length >= MAX_CUES) break;
     const header = await readHeaderAt(src, pos, end);
     if (!header) break;
     const bodyEnd = header.size < 0 ? end : Math.min(end, header.start + header.size);
@@ -309,7 +445,6 @@ async function parseCluster(src, start, end, wanted, cues, progress) {
     }
     if (header.size < 0) break;
     pos = bodyEnd;
-    progress?.(pos / Math.max(1, end));
   }
   return cues;
 }
@@ -318,12 +453,14 @@ async function handleBlock(src, start, size, wanted, cues, clusterTime) {
   if (size <= 0) return;
   const head = await src.read(start, Math.min(16, size));
   const block = parseBlockHeader(head);
-  if (!block || block.lacing !== 0) return;
-  if (block.track !== wanted.number) return;
+  if (!block || block.track !== wanted.number) return;
   const textLength = size - block.offset;
-  if (textLength <= 0 || textLength > 65536) return;
+  if (textLength <= 0 || textLength > MAX_BLOCK_BYTES) return;
   const body = await src.read(start + block.offset, textLength);
-  pushCue(cues, clusterTime + block.relative, body, wanted, 0);
+  const frames = splitLaces(body, 0, textLength, block.lacing);
+  for (const frame of frames) {
+    pushCue(cues, clusterTime + block.relative, body.subarray(frame.offset, frame.offset + frame.length), wanted, 0);
+  }
 }
 
 async function handleBlockGroup(src, start, size, wanted, cues, clusterTime) {
@@ -331,20 +468,24 @@ async function handleBlockGroup(src, start, size, wanted, cues, clusterTime) {
   const end = start + size;
   let duration = 0;
   let relative = 0;
+  let lacing = 0;
   let hasBlock = false;
   let blockText = null;
-  while (pos < end) {
+  let guard = 0;
+  while (pos < end && guard < 64) {
+    guard += 1;
     const header = await readHeaderAt(src, pos, end);
     if (!header) break;
     const bodyEnd = header.size < 0 ? end : Math.min(end, header.start + header.size);
     if (header.id === ID.BLOCK) {
       const head = await src.read(header.start, Math.min(16, header.size));
       const block = parseBlockHeader(head);
-      if (block && block.track === wanted.number && block.lacing === 0) {
+      if (block && block.track === wanted.number) {
         hasBlock = true;
         relative = block.relative;
+        lacing = block.lacing;
         const textLength = header.size - block.offset;
-        if (textLength > 0 && textLength <= 65536) {
+        if (textLength > 0 && textLength <= MAX_BLOCK_BYTES) {
           blockText = await src.read(header.start + block.offset, textLength);
         }
       }
@@ -356,7 +497,16 @@ async function handleBlockGroup(src, start, size, wanted, cues, clusterTime) {
     pos = bodyEnd;
   }
   if (hasBlock && blockText) {
-    pushCue(cues, clusterTime + relative, blockText, wanted, duration);
+    const frames = splitLaces(blockText, 0, blockText.length, lacing);
+    for (const frame of frames) {
+      pushCue(
+        cues,
+        clusterTime + relative,
+        blockText.subarray(frame.offset, frame.offset + frame.length),
+        wanted,
+        duration
+      );
+    }
   }
 }
 
@@ -375,9 +525,11 @@ function pushCue(cues, timeMs, body, track, duration) {
   });
 }
 
-async function extractMkv(file, onProgress) {
+async function extractMkv(file, onProgress, onCues) {
   const src = new FileSource(file);
   const size = src.size;
+  const report = (ratio, stage, cueCount) => onProgress?.(ratio, stage || "scan", src, cueCount || 0);
+
   const first = await readHeaderAt(src, 0, size);
   if (!first || first.id !== ID.EBML) {
     return makeResult([], null, [], "这个文件不像是 MKV（缺 EBML 头）");
@@ -399,14 +551,17 @@ async function extractMkv(file, onProgress) {
   if (!segment) return makeResult([], null, [], "找不到 MKV 的 Segment");
 
   const segEnd = segment.size < 0 ? size : Math.min(size, segment.start + segment.size);
-  let tracks = [];
+  const span = Math.max(1, segEnd - segment.start);
   const cues = [];
+  let tracks = [];
   let wanted = null;
+  let emitted = 0;
   pos = segment.start;
   guard = 0;
 
-  while (pos < segEnd && guard < 1000000) {
+  while (pos < segEnd && guard < 2000000) {
     guard += 1;
+    if (cancelled) break;
     const header = await readHeaderAt(src, pos, segEnd);
     if (!header) break;
     const bodyEnd = header.size < 0 ? segEnd : Math.min(segEnd, header.start + header.size);
@@ -416,7 +571,7 @@ async function extractMkv(file, onProgress) {
         wanted = pickTrack(tracks);
         if (!wanted) {
           const bitmaps = tracks.filter((track) => track.bitmap);
-          onProgress?.(1);
+          report(1, "done", 0);
           return makeResult(
             [],
             null,
@@ -426,20 +581,26 @@ async function extractMkv(file, onProgress) {
               : "文件里没有文本字幕轨"
           );
         }
+        report(0.02, "scan", 0);
       }
     } else if (header.id === ID.CLUSTER && wanted) {
       if (cues.length < MAX_CUES) {
-        await parseCluster(src, header.start, bodyEnd, wanted, cues, (ratio) =>
-          onProgress?.(Math.min(1, 0.05 + ratio * 0.95))
-        );
+        await parseCluster(src, header.start, bodyEnd, wanted, cues);
+        // 边扫边给：大文件要扫几十秒，让人先有字幕看
+        if (onCues && cues.length - emitted >= 150) {
+          const batch = makeResult(cues.slice(emitted), null, [], "").cues;
+          emitted = cues.length;
+          if (batch.length) onCues(batch);
+        }
       }
     }
     if (header.size < 0) break;
     pos = bodyEnd;
-    onProgress?.(Math.min(1, pos / Math.max(1, segEnd)));
+    report(Math.min(0.995, (pos - segment.start) / span), "scan", cues.length);
   }
 
   if (!wanted) return makeResult([], null, tracks, "没有找到字幕轨");
+  report(1, "done", cues.length);
   return makeResult(cues, publicTrack(wanted), tracks.map(publicTrack), "");
 }
 
@@ -570,9 +731,11 @@ function parseStbl(buf, stbl) {
   return { sampleSizes, deltas, offsets, entryType };
 }
 
-async function extractMp4(file, onProgress) {
+async function extractMp4(file, onProgress, onCues) {
   const src = new FileSource(file);
   const size = src.size;
+  const report = (ratio, stage, cueCount) =>
+    onProgress?.(ratio, stage || "scan", src, cueCount || 0);
   let pos = 0;
   let moov = null;
   let guard = 0;
@@ -596,7 +759,7 @@ async function extractMp4(file, onProgress) {
       break;
     }
     pos += boxSize;
-    onProgress?.((pos / Math.max(1, size)) * 0.3);
+    report(Math.min(0.3, (pos / Math.max(1, size)) * 0.3), "tracks");
   }
   if (!moov) return makeResult([], null, [], "这个 MP4 找不到 moov（文件可能不完整）");
   const length = moov.end - moov.start;
@@ -637,6 +800,7 @@ async function extractMp4(file, onProgress) {
   const cues = [];
   let time = 0;
   for (let i = 0; i < track.sampleSizes.length && cues.length < MAX_CUES; i += 1) {
+    if (cancelled) break;
     const sampleSize = track.sampleSizes[i];
     const duration = track.deltas[i] || 0;
     const startSeconds = time / track.timescale;
@@ -656,21 +820,21 @@ async function extractMp4(file, onProgress) {
       endMs: Math.round(endSeconds * 1000),
       text,
     });
-    if (i % 200 === 0) onProgress?.(Math.min(1, i / track.sampleSizes.length));
+    if (i % 200 === 0) report(Math.min(0.98, 0.3 + (i / track.sampleSizes.length) * 0.7), "scan");
   }
-  onProgress?.(1);
+  report(1, "done");
   return makeResult(cues, null, [], "");
 }
 
 // ---------------------------------------------------------------- 入口
 
-async function extractFromFile(file, onProgress) {
+async function extractFromFile(file, onProgress, onCues) {
   const name = String((file && file.name) || "").toLowerCase();
   const dot = name.lastIndexOf(".");
   const suffix = dot >= 0 ? name.slice(dot) : "";
   if (!file || !file.size) return makeResult([], null, [], "文件是空的");
-  if ([".mkv", ".mkm", ".webm"].includes(suffix)) return extractMkv(file, onProgress);
-  if ([".mp4", ".m4v", ".mov"].includes(suffix)) return extractMp4(file, onProgress);
+  if ([".mkv", ".mkm", ".webm"].includes(suffix)) return extractMkv(file, onProgress, onCues);
+  if ([".mp4", ".m4v", ".mov"].includes(suffix)) return extractMp4(file, onProgress, onCues);
   return makeResult([], null, [], `暂不支持 ${suffix || "这种"} 格式，请手动加载字幕文件`);
 }
 
@@ -694,28 +858,73 @@ function cuesToSrt(cues) {
   return lines.join("\n");
 }
 
+/**
+ * 带节流的进度回调：真正耗时的是一百万次 slice，进度消息本身不能成为负担。
+ * 主线程每收到一条都要改 DOM，所以最多 4 条/秒、且百分比要有变化。
+ */
+function throttleProgress(emit) {
+  let lastAt = 0;
+  let lastPercent = -1;
+  let lastStage = "";
+  return (ratio, stage, src, cueCount) => {
+    const percent = Math.round(Math.max(0, Math.min(1, Number(ratio) || 0)) * 100);
+    const now = Date.now();
+    const sameStage = (stage || "") === lastStage;
+    if (sameStage && percent === lastPercent) return;
+    if (sameStage && percent - lastPercent < 2 && now - lastAt < 350) return;
+    if (now - lastAt < 200 && percent < 100) return;
+    lastAt = now;
+    lastPercent = percent;
+    lastStage = stage || "";
+    emit(percent, lastStage, src ? src.stats() : null, cueCount || 0);
+  };
+}
+
+async function runJob(data, post) {
+  cancelled = false;
+  const id = data.id;
+  const started = Date.now();
+  let collected = 0;
+  const report = throttleProgress((percent, stage, stats, cueCount) =>
+    post({ type: "progress", id, percent, stage, stats, cues: cueCount })
+  );
+  const onCues = (batch) => {
+    collected += batch.length;
+    post({ type: "cues", id, cues: batch, count: collected });
+  };
+  const startedSource = { reads: 0, bytes: 0 };
+  try {
+    // 先报一条"开始"，让页面立刻有反馈
+    post({ type: "progress", id, percent: 0, stage: "open", stats: startedSource, cues: 0 });
+    const result = await extractFromFile(data.file, report, onCues);
+    post({
+      type: "done",
+      id,
+      cues: result.cues,
+      track: result.track,
+      tracks: result.tracks,
+      reason: result.reason,
+      elapsed: Date.now() - started,
+    });
+  } catch (error) {
+    post({ type: "error", id, message: String((error && error.message) || error) });
+  }
+}
+
 // 页面（普通 <script>）里用 Worker 加载；Node 里跑测试时导出函数。
 if (typeof self !== "undefined" && typeof self.postMessage === "function") {
-  self.onmessage = async (event) => {
+  self.onmessage = (event) => {
     const data = event.data || {};
-    if (data.type !== "extract") return;
-    const id = data.id;
-    try {
-      const result = await extractFromFile(data.file, (ratio) => {
-        const percent = Math.round(Math.max(0, Math.min(1, ratio)) * 100);
-        self.postMessage({ type: "progress", id, percent });
-      });
-      self.postMessage({
-        type: "done",
-        id,
-        cues: result.cues,
-        track: result.track,
-        tracks: result.tracks,
-        reason: result.reason,
-      });
-    } catch (error) {
-      self.postMessage({ type: "error", id, message: String((error && error.message) || error) });
+    if (data.type === "ping") {
+      self.postMessage({ type: "pong", id: data.id });
+      return;
     }
+    if (data.type === "cancel") {
+      cancelled = true;
+      return;
+    }
+    if (data.type !== "extract") return;
+    runJob(data, (message) => self.postMessage(message));
   };
 }
 
@@ -727,7 +936,10 @@ if (typeof module !== "undefined" && module.exports) {
     cuesToSrt,
     pickTrack,
     parseBlockHeader,
+    splitLaces,
     readVint,
     readId,
+    FileSource,
+    MAX_CUES,
   };
 }

@@ -671,6 +671,80 @@ def _parse_block_head(
     return track, relative, buf[width + 2], width + 3
 
 
+def _split_laces(body: bytes, flags: int) -> list[bytes]:
+    """把连块（lacing）拆成多帧。
+
+    mkvmerge 有时会把多行字幕塞进同一个 Block。不拆就会整条字幕轨被丢掉，
+    表现是"明明有字幕，抽出来 0 条"。1=Xiph，2=固定长度，3=EBML 差量。
+    """
+
+    lacing = (flags >> 1) & 0x03
+    if not lacing or len(body) < 2:
+        return [body] if body else []
+    count = body[0] + 1
+    if count < 2 or count > 64:
+        # 说不通的 lacing 头：整段当成一条，宁可多一条也别丢
+        return [body[1:]] if len(body) > 1 else []
+
+    position = 1
+    sizes: list[int] = []
+    if lacing == 2:  # 固定长度
+        each = (len(body) - position) // count
+        if each <= 0:
+            return []
+        for _ in range(count):
+            sizes.append(each)
+        frames = [body[position + i * each : position + (i + 1) * each] for i in range(count)]
+        remainder = body[position + count * each :]
+        if remainder:
+            frames[-1] = frames[-1] + remainder
+        return [frame for frame in frames if frame]
+
+    if lacing == 1:  # Xiph：每帧长度用 255 续写
+        for _ in range(count - 1):
+            size = 0
+            while position < len(body):
+                byte = body[position]
+                position += 1
+                size += byte
+                if byte != 0xFF:
+                    break
+            sizes.append(size)
+    else:  # EBML：首帧无符号，其余是相对上一帧的带符号差量
+        previous = 0
+        for index in range(count - 1):
+            if position >= len(body):
+                break
+            try:
+                width = _vint_width(body[position])
+            except _Abort:
+                break
+            if position + width > len(body):
+                break
+            value = int.from_bytes(body[position : position + width], "big")
+            value &= (1 << (7 * width)) - 1
+            position += width
+            if index == 0:
+                previous = value
+            else:
+                bias = (1 << (7 * width - 1)) - 1
+                previous += value - bias
+            if previous < 0:
+                previous = 0
+            sizes.append(previous)
+
+    frames = []
+    offset = position
+    for size in sizes:
+        if size <= 0 or offset + size > len(body):
+            break
+        frames.append(body[offset : offset + size])
+        offset += size
+    if offset < len(body):
+        frames.append(body[offset:])
+    return [frame for frame in frames if frame]
+
+
 def _read_simple_block(
     st: _EbmlStream,
     size: int,
@@ -679,7 +753,7 @@ def _read_simple_block(
     target: int,
     items: list[tuple[int, int | None, bytes]],
 ) -> None:
-    """读一个 SimpleBlock；非目标轨 / 带 lacing 的块只跳过不读 payload。"""
+    """读一个 SimpleBlock；非目标轨只跳过不读 payload。"""
 
     if size < 4:
         return
@@ -689,8 +763,7 @@ def _read_simple_block(
     if parsed is None:
         return
     track, relative, flags, data_offset = parsed
-    # lacing 在 flags 的 bit 1-2；字幕极少 lacing，直接放弃这一块
-    if track != target or flags & 0x06:
+    if track != target:
         return
     body_length = size - data_offset
     if body_length <= 0 or body_length > _MAX_ELEMENT_BYTES:
@@ -699,7 +772,8 @@ def _read_simple_block(
     missing = body_length - len(body)
     if missing > 0:
         body += st.read(missing)
-    items.append((cluster_ts + relative, None, body))
+    for frame in _split_laces(body, flags):
+        items.append((cluster_ts + relative, None, frame))
 
 
 def _read_block_group(
@@ -741,12 +815,13 @@ def _read_block_group(
     if parsed is None:
         return
     track, relative, flags, data_offset = parsed
-    if track != target or flags & 0x06:
+    if track != target:
         return
     body = block[data_offset:]
     if not body:
         return
-    items.append((cluster_ts + relative, duration, body))
+    for frame in _split_laces(body, flags):
+        items.append((cluster_ts + relative, duration, frame))
 
 
 def _parse_cluster(

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>一起观影</title>
     <link rel="icon" href="/static/favicon.svg" />
-    <link rel="stylesheet" href="/static/style.css" />
+    <link rel="stylesheet" href="/static/style.css?v=1.6.0" />
   </head>
   <body>
     <header class="topbar">
@@ -52,7 +52,9 @@
             <p>AI 会跟着字幕看剧情，看到有意思的地方会小声说一句。</p>
             <p class="ph-tip">NAS 上的片源直接点播，也可以打开电脑里的文件</p>
           </div>
+          <div class="subtitle-text" id="subtitleText"></div>
           <div class="subtitle-layer" id="subtitleLayer"></div>
+          <div class="sub-status" id="subStatus" hidden></div>
           <div class="thinking" id="thinking" hidden>
             <span class="dots"><i></i><i></i><i></i></span> AI 在想…
           </div>
@@ -138,6 +140,6 @@
     </div>
 
     <div class="toasts" id="toasts"></div>
-    <script src="/static/app.js" defer></script>
+    <script src="/static/app.js?v=1.6.0" defer></script>
   </body>
 </html>

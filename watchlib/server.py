@@ -28,7 +28,7 @@ from .ffmpeg import build_command
 
 __all__ = ["ServerContext", "WatchHTTPServer", "start_server", "stop_server"]
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 CHUNK = 256 * 1024
 SESSION_ROUTE = re.compile(r"^/api/session/([0-9a-fA-F]{6,32})(?:/([a-zA-Z.-]+))?$")
 STREAM_ROUTE = re.compile(r"^/api/stream/([0-9a-fA-F]{6,32})$")
@@ -317,6 +317,8 @@ class WatchHandler(BaseHTTPRequestHandler):
                 return self._send_json(self.ctx.engine.events(session_id, after_id))
             if action in ("subtitles.vtt", "subtitle.vtt"):
                 return self._serve_vtt(session_id, query)
+            if action == "cues":
+                return self._serve_cues(session_id, query)
             if action == "subtitle-info":
                 return self._subtitle_info(session_id)
             if action == "stream":
@@ -529,6 +531,27 @@ class WatchHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": count > 0, "count": count})
 
     # ------------------------------------------------------------- 视频
+    def _serve_cues(self, session_id: str, query: dict) -> None:
+        """返回整条时间轴，让网页自己画字幕（不再依赖 <track> 的 VTT）。"""
+
+        session = self.ctx.engine.get(session_id)
+        if session is None:
+            return self._send_error_json("session_not_found", 404)
+        try:
+            offset = float(query.get("offset", ["0"])[0])
+        except ValueError:
+            offset = 0.0
+        items = [cue.to_dict() for cue in session.cues]
+        self._send_json(
+            {
+                "ok": True,
+                "count": len(items),
+                "name": session.subtitle_name,
+                "offset": offset,
+                "cues": items,
+            }
+        )
+
     def _serve_vtt(self, session_id: str, query: dict) -> None:
         session = self.ctx.engine.get(session_id)
         if session is None:
