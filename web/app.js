@@ -85,6 +85,7 @@
     cueTimer: null,
     diag: { lines: [], workerUsed: null, error: "" },
     localUrl: "",
+    subWatchdog: null,
     ext: { running: false, base: 0, startedAt: 0 },
     danmakuQueue: [],
     danmakuTimer: null,
@@ -547,18 +548,37 @@
     return text;
   }
 
+  // 用定时器而不是 requestAnimationFrame：字幕 5 帧/秒足够，
+  // 但 rAF 在后台标签页会被完全暂停，切走再切回来字幕会停在老台词上。
+  // 内联样式兜底：就算 style.css 整个没被老内核解析，字幕也照样画在画面上。
+  const INLINE_SUB_STYLE = [
+    "position:absolute",
+    "left:0",
+    "right:0",
+    "bottom:8%",
+    "text-align:center",
+    "color:#fff",
+    "white-space:pre-line",
+    "font-size:22px",
+    "font-weight:600",
+    "z-index:9",
+    "text-shadow:0 2px 6px rgba(0,0,0,.95),1px 1px 0 #000,-1px 1px 0 #000,1px -1px 0 #000,-1px -1px 0 #000",
+    "pointer-events:none",
+  ].join(";");
+
   function renderSubtitleFrame() {
     const session = state.session;
     if (!session || session.source === "external") return;
     const text = cueTextAt(getPosition());
     if (text !== state.cueActive) {
       state.cueActive = text;
-      if (el.subtitleText) el.subtitleText.textContent = text;
+      if (el.subtitleText) {
+        el.subtitleText.textContent = text;
+        el.subtitleText.style.cssText = INLINE_SUB_STYLE;
+      }
     }
   }
 
-  // 用定时器而不是 requestAnimationFrame：字幕 5 帧/秒足够，
-  // 但 rAF 在后台标签页会被完全暂停，切走再切回来字幕会停在老台词上。
   function startSubtitleRender() {
     if (state.cueTimer) return;
     state.cueTimer = setInterval(renderSubtitleFrame, 180);
@@ -675,6 +695,10 @@
 
   function cancelLocalSubtitleJob() {
     state.subJob += 1;
+    if (state.subWatchdog) {
+      clearTimeout(state.subWatchdog);
+      state.subWatchdog = null;
+    }
     if (state.subWorker) {
       try {
         state.subWorker.postMessage({ type: "cancel" });
@@ -695,6 +719,23 @@
     recordDiag(
       `开始：${file.name} · ${(file.size / 1048576).toFixed(1)} MB · ${file.type || "未知类型"}`
     );
+    // 看门狗：Worker 建起来了却一声不吭（被浏览器策略拦在半路）时，
+    // 90 秒还没有任何进展就杀掉它、改走主线程，别让用户干等。
+    state.subWatchdog = setTimeout(() => {
+      if (state.subJob !== jobId || state.session !== session) return;
+      if (state.cues.length) return;
+      if (state.diag.workerUsed !== "worker") return;
+      recordDiag("看门狗：90 秒没有任何进展，Worker 疑似被浏览器拦了，改走主线程");
+      if (state.subWorker) {
+        try {
+          state.subWorker.terminate();
+        } catch (err) {
+          /* ignore */
+        }
+        state.subWorker = null;
+      }
+      runMainThreadExtraction(window.__watchSubtitleExtract, file, jobId);
+    }, 90000);
     const worker = await getSubWorker();
     if (worker) {
       state.diag.workerUsed = "worker";
@@ -773,6 +814,10 @@
   }
 
   function handleExtractionData(data) {
+    if (state.subWatchdog) {
+      clearTimeout(state.subWatchdog);
+      state.subWatchdog = null;
+    }
     if (data.id !== state.subJob) return; // 上一部片子的结果，丢掉
     const session = state.session;
     if (!session) return;
