@@ -44,6 +44,7 @@
     btnSubtitle: $("btnSubtitle"),
     btnRefetch: $("btnRefetch"),
     btnSubInfo: $("btnSubInfo"),
+    btnDiagCopy: $("btnDiagCopy"),
     subtitleTip: $("subtitleTip"),
     noteList: $("noteList"),
     noteCount: $("noteCount"),
@@ -81,6 +82,7 @@
     cuesName: "",
     cueActive: "",
     cueTimer: null,
+    diag: { lines: [], workerUsed: null, error: "" },
     localUrl: "",
     ext: { running: false, base: 0, startedAt: 0 },
     danmakuQueue: [],
@@ -434,6 +436,51 @@
     el.subStatus.hidden = false;
   }
 
+  /** 诊断记录：出问题时把整条链路留痕，方便「复制诊断」一次性看全。 */
+  function recordDiag(line) {
+    if (!line) return;
+    state.diag.lines.push(`${new Date().toLocaleTimeString()} ${line}`);
+    if (state.diag.lines.length > 40) state.diag.lines.shift();
+  }
+
+  /** 把整条字幕链路打包复制：以后排查不用靠猜。 */
+  async function copyDiagnostics() {
+    const session = state.session;
+    const lines = [
+      "一起观影 · 字幕诊断（v1.7.0）",
+      `页面地址：${location.href}`,
+      `浏览器：${navigator.userAgent}`,
+      `Worker 支持：${typeof Worker !== "undefined" ? "有" : "无"} · 实际使用：${state.diag.workerUsed || "未开始"}`,
+      `当前影片：${session ? session.title : "无"} · 模式：${session ? session.source : "-"}`,
+      `字幕条数：${state.cues.length} · 字幕名：${state.cuesName || "无"}`,
+      `解析错误：${state.diag.error || "无"}`,
+      `链路记录：\n${(state.diag.lines || []).join("\n") || "（还没有任何记录）"}`,
+    ];
+    const text = lines.join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      toast("诊断信息已复制，直接粘贴发给 AI 就行。");
+      return;
+    } catch (err) {
+      /* 老浏览器没有 clipboard API，退回选中文本 */
+    }
+    const box = document.createElement("textarea");
+    box.value = text;
+    box.style.position = "fixed";
+    box.style.opacity = "0";
+    document.body.appendChild(box);
+    box.select();
+    let copied = false;
+    try {
+      copied = document.execCommand("copy");
+    } catch (err) {
+      copied = false;
+    }
+    box.remove();
+    if (copied) toast("诊断信息已复制，直接粘贴发给 AI 就行。");
+    else toast("复制失败，诊断内容已显示在弹出的文本框里。", true);
+  }
+
   function setCues(cues, name) {
     const list = [];
     for (const cue of Array.isArray(cues) ? cues : []) {
@@ -614,6 +661,7 @@
 
   function onWorkerCrash(event) {
     if (event && event.preventDefault) event.preventDefault();
+    recordDiag(`Worker 崩溃：${event && event.message ? event.message : "未知错误"}`);
     try {
       if (state.subWorker) state.subWorker.terminate();
     } catch (err) {
@@ -642,22 +690,87 @@
     const jobId = state.subJob;
     clearCues();
     setSubStatus("正在打开影片、解析容器…", "busy");
+    recordDiag(
+      `开始：${file.name} · ${(file.size / 1048576).toFixed(1)} MB · ${file.type || "未知类型"}`
+    );
     const worker = await getSubWorker();
-    if (!worker) {
-      setSubStatus("这个浏览器没法在后台解析影片，请点「加载字幕」手动选 srt/ass。", "warn");
+    if (worker) {
+      state.diag.workerUsed = "worker";
+      if (jobId !== state.subJob || state.session !== session) return;
+      try {
+        worker.postMessage({ type: "extract", id: jobId, file });
+      } catch (err) {
+        setSubStatus(`字幕提取失败：${err.message}`, "warn");
+      }
       return;
     }
+    // Worker 建不起来（被代理 / CSP / 浏览器策略拦了）：退回页面主线程解析。
+    // extractFromFile 本身是异步的（每次读字节都会让出事件循环），不会把页面冻死。
+    const fallback = await loadFallbackScript();
+    if (!fallback) {
+      state.diag.workerUsed = "none";
+      setSubStatus(
+        "这个浏览器没法解析影片字幕（后台线程被拦了），请点「加载字幕」手动选 srt/ass。",
+        "warn"
+      );
+      return;
+    }
+    state.diag.workerUsed = "main-thread";
+    setSubStatus("后台线程被拦了，改在页面里解析（进度条照旧）…", "busy");
     if (jobId !== state.subJob || state.session !== session) return;
+    runMainThreadExtraction(fallback, file, jobId);
+  }
+
+  /** 用 <script> 标签把解析器加载进页面：Worker 不可用时的第二选择。 */
+  function loadFallbackScript() {
+    return new Promise((resolve) => {
+      if (window.__watchSubtitleExtract) return resolve(window.__watchSubtitleExtract);
+      const script = document.createElement("script");
+      script.src = `/static/subtitle-worker.js?v=${Date.now()}`;
+      script.onload = () => resolve(window.__watchSubtitleExtract || null);
+      script.onerror = () => resolve(null);
+      document.head.appendChild(script);
+      setTimeout(() => resolve(window.__watchSubtitleExtract || null), 8000);
+    });
+  }
+
+  async function runMainThreadExtraction(api, file, jobId) {
+    const started = Date.now();
+    const report = (ratio, stage, src, cueCount) => {
+      const percent = Math.round(Math.max(0, Math.min(1, Number(ratio) || 0)) * 100);
+      handleExtractionData({
+        type: "progress",
+        id: jobId,
+        percent,
+        stage,
+        stats: src ? src.stats() : null,
+        cues: cueCount || 0,
+      });
+    };
+    const onCues = (batch) => {
+      handleExtractionData({ type: "cues", id: jobId, cues: batch, count: batch.length });
+    };
     try {
-      worker.postMessage({ type: "extract", id: jobId, file });
+      const result = await api.extractFromFile(file, report, onCues);
+      handleExtractionData({
+        type: "done",
+        id: jobId,
+        cues: result.cues,
+        track: result.track,
+        tracks: result.tracks,
+        reason: result.reason,
+        elapsed: Date.now() - started,
+      });
     } catch (err) {
-      setSubStatus(`字幕提取失败：${err.message}`, "warn");
+      handleExtractionData({
+        type: "error",
+        id: jobId,
+        message: String((err && err.message) || err),
+      });
     }
   }
 
-  function onSubWorkerMessage(event) {
-    const data = event.data || {};
-    if (data.type === "pong") return;
+  function handleExtractionData(data) {
     if (data.id !== state.subJob) return; // 上一部片子的结果，丢掉
     const session = state.session;
     if (!session) return;
@@ -669,18 +782,37 @@
       const percent = Math.max(0, Math.min(100, Math.round(data.percent || 0)));
       const got = data.cues > 0 ? ` · 已找到 ${data.cues} 条` : "";
       setSubStatus(`提取字幕：${stage} ${percent}%${read}${got}`, "busy");
+      recordDiag(
+        `${stage} ${percent}% · 读 ${stats.reads || 0} 次 / ${
+          stats.bytes ? (stats.bytes / 1048576).toFixed(1) : 0
+        } MB · 找到 ${data.cues || 0} 条`
+      );
       return;
     }
     if (data.type === "cues") {
       const total = appendCues(data.cues);
-      if (total) setSubStatus(`提取字幕：已找到 ${total} 条，可以边看边等`, "busy");
+      if (total) {
+        setSubStatus(`提取字幕：已找到 ${total} 条，可以边看边等`, "busy");
+        recordDiag(`批次 +${data.cues.length} 条，累计 ${total}`);
+      }
       return;
     }
     if (data.type === "error") {
+      state.diag.error = String(data.message || "");
       setSubStatus(`字幕提取失败：${data.message}`, "warn");
+      recordDiag(`错误：${data.message}`);
       return;
     }
-    if (data.type === "done") applyLocalCues(session, data);
+    if (data.type === "done") {
+      recordDiag(`完成：${(data.cues || []).length} 条 · ${data.reason || "ok"}`);
+      applyLocalCues(session, data);
+    }
+  }
+
+  function onSubWorkerMessage(event) {
+    const data = event.data || {};
+    if (data.type === "pong") return;
+    handleExtractionData(data);
   }
 
   async function applyLocalCues(session, data) {
@@ -1307,6 +1439,7 @@
     });
     el.btnSubtitle.addEventListener("click", () => el.localSub.click());
     el.btnSubInfo.addEventListener("click", () => showSubtitleInfo(false));
+    el.btnDiagCopy.addEventListener("click", copyDiagnostics);
     el.btnRefetch.addEventListener("click", refetchSubtitle);
     el.btnExternal.addEventListener("click", startExternal);
     el.btnEnd.addEventListener("click", endSession);

@@ -943,3 +943,9 @@ if (typeof module !== "undefined" && module.exports) {
     MAX_CUES,
   };
 }
+
+// 主线程兜底用：Worker 建不起来时，页面用 <script> 加载本文件，直接调 extractFromFile。
+// （Worker 环境里没有 window，Node 环境里没有 window，这里天然不会互相干扰。）
+if (typeof window !== "undefined") {
+  window.__watchSubtitleExtract = { extractFromFile, extractMkv, extractMp4, MAX_CUES };
+}
