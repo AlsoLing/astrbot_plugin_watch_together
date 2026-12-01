@@ -110,7 +110,7 @@ native_extract = getattr(_native_mod, "extract", None) if _native_mod else None
 native_probe = getattr(_native_mod, "probe", None) if _native_mod else None
 
 PLUGIN_NAME = "astrbot_plugin_watch_together"
-PLUGIN_VERSION = "1.7.2"
+PLUGIN_VERSION = "1.7.3"
 
 # Dashboard 可视化视图用的辅助模块（老版本 AstrBot 可能没有）
 try:

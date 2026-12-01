@@ -450,7 +450,7 @@
   async function copyDiagnostics() {
     const session = state.session;
     const lines = [
-      "一起观影 · 字幕诊断（v1.7.0）",
+      "一起观影 · 字幕诊断（v1.7.3）",
       `页面地址：${location.href}`,
       `浏览器：${navigator.userAgent}`,
       `Worker 支持：${typeof Worker !== "undefined" ? "有" : "无"} · 实际使用：${state.diag.workerUsed || "未开始"}`,
@@ -553,10 +553,8 @@
   // 内联样式兜底：就算 style.css 整个没被老内核解析，字幕也照样画在画面上。
   const INLINE_SUB_STYLE = [
     "position:absolute",
-    "left:0",
-    "right:0",
-    "bottom:8%",
     "text-align:center",
+    "margin:0",
     "color:#fff",
     "white-space:pre-line",
     "font-size:22px",
@@ -565,6 +563,19 @@
     "text-shadow:0 2px 6px rgba(0,0,0,.95),1px 1px 0 #000,-1px 1px 0 #000,1px -1px 0 #000,-1px -1px 0 #000",
     "pointer-events:none",
   ].join(";");
+
+  /** 字幕贴着视频实际显示区摆（object-fit:contain 有黑边时也不跑偏），并水平居中。 */
+  function positionSubtitleBox() {
+    if (!el.subtitleText || !el.video || !el.screen) return;
+    const v = el.video.getBoundingClientRect();
+    const s = el.screen.getBoundingClientRect();
+    if (!v.width || !s.width) return;
+    el.subtitleText.style.left = Math.max(0, v.left - s.left) + "px";
+    el.subtitleText.style.top = Math.max(0, v.top - s.top) + "px";
+    el.subtitleText.style.width = v.width + "px";
+    el.subtitleText.style.right = "auto";
+    el.subtitleText.style.bottom = "auto";
+  }
 
   function renderSubtitleFrame() {
     const session = state.session;
@@ -575,8 +586,11 @@
       if (el.subtitleText) {
         el.subtitleText.textContent = text;
         el.subtitleText.style.cssText = INLINE_SUB_STYLE;
+        positionSubtitleBox();
       }
+      return;
     }
+    positionSubtitleBox();
   }
 
   function startSubtitleRender() {

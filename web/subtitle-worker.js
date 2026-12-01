@@ -116,6 +116,17 @@ class FileSource {
     return this._load(start, wanted);
   }
 
+  /** 精确读取（不带读放大）：字幕载荷用这条，窗口化解析下不需要顺带多读。 */
+  async readExact(offset, length) {
+    const start = this._clamp(offset);
+    const stop = Math.min(this.size, start + Math.max(0, Math.floor(Number(length) || 0)));
+    if (stop <= start) return new Uint8Array(0);
+    this.reads += 1;
+    this.bytes += stop - start;
+    const buffer = await this.file.slice(start, stop).arrayBuffer();
+    return new Uint8Array(buffer);
+  }
+
   stats() {
     return { reads: this.reads, bytes: this.bytes };
   }
@@ -266,7 +277,7 @@ function pickTrack(tracks) {
 async function readHeaderAt(src, pos, end) {
   if (pos + 2 > end) return null;
   const length = Math.min(12, end - pos);
-  const buf = await src.read(pos, length);
+  const buf = await src.readExact(pos, length);
   if (buf.length < 2) return null;
   const id = readId(buf, 0);
   if (!id) return null;
@@ -290,7 +301,7 @@ async function parseTracks(src, start, end) {
     if (!item) break;
     const bodyEnd = item.size < 0 ? end : Math.min(end, item.start + item.size);
     if (item.id === ID.TRACK_ENTRY && item.size > 0 && item.size <= 65536) {
-      const data = await src.read(item.start, item.size);
+      const data = await src.readExact(item.start, item.size);
       const track = parseTrackEntry(data);
       if (track) tracks.push(track);
     }
@@ -426,77 +437,104 @@ function splitLaces(buf, start, total, lacing) {
 }
 
 async function parseCluster(src, start, end, wanted, cues) {
+  // 窗口化解析：进入 Cluster 一次读 1MB，块头全在内存里解析；
+  // 视频载荷不读，直接按 size 算术跳过。旧版每个块头都单独 slice 一次，
+  // 2GB 的片子要 5 万次往返（实测 3 分钟）；窗口化后只剩几千次。
   let pos = start;
   let clusterTime = 0;
-  let guard = 0;
-  while (pos < end && guard < 200000) {
-    guard += 1;
+  let buf = new Uint8Array(0);
+  let bufStart = start;
+  const WINDOW = 1024 * 1024;
+
+  const need = async (p, len) => {
+    if (p >= bufStart && p + len <= bufStart + buf.length) return true;
+    buf = await src.read(p, Math.min(end, p + WINDOW) - p);
+    bufStart = p;
+    return p + len <= bufStart + buf.length;
+  };
+  const at = (p) => p - bufStart;
+
+  while (pos < end) {
     if (cancelled || cues.length >= MAX_CUES) break;
-    const header = await readHeaderAt(src, pos, end);
-    if (!header) break;
-    const bodyEnd = header.size < 0 ? end : Math.min(end, header.start + header.size);
-    if (header.id === ID.TIMESTAMP) {
-      const data = await src.read(header.start, Math.min(8, header.size));
-      clusterTime = toUint(data);
-    } else if (header.id === ID.SIMPLE_BLOCK) {
-      await handleBlock(src, header.start, header.size, wanted, cues, clusterTime);
-    } else if (header.id === ID.BLOCK_GROUP) {
-      await handleBlockGroup(src, header.start, header.size, wanted, cues, clusterTime);
+    if (!(await need(pos, 12))) break;
+    const off = at(pos);
+    const id = readId(buf, off);
+    if (!id) break;
+    const size = readVint(buf, off + id.len);
+    if (!size) break;
+    const bodyStart = pos + id.len + size.len;
+    const bodyEnd = size.unknown ? end : Math.min(end, bodyStart + size.value);
+
+    if (id.value === ID.TIMESTAMP) {
+      const len = Math.min(8, Math.max(0, bodyEnd - bodyStart));
+      if (len > 0 && await need(pos, bodyStart - pos + len)) {
+        clusterTime = toUint(buf.subarray(at(bodyStart), at(bodyStart) + len));
+      }
+    } else if (id.value === ID.SIMPLE_BLOCK) {
+      const headLen = Math.min(16, Math.max(0, bodyEnd - bodyStart));
+      if (headLen > 0 && await need(pos, bodyStart - pos + headLen)) {
+        const block = parseBlockHeader(
+          buf.subarray(at(bodyStart), at(bodyStart) + headLen)
+        );
+        if (block && block.track === wanted.number) {
+          const textLength = bodyEnd - bodyStart - block.offset;
+          if (textLength > 0 && textLength <= MAX_BLOCK_BYTES) {
+            const body = await src.readExact(bodyStart + block.offset, textLength);
+            const frames = splitLaces(body, 0, textLength, block.lacing);
+            for (const frame of frames) {
+              pushCue(cues, clusterTime + block.relative, body.subarray(frame.offset, frame.offset + frame.length), wanted, 0);
+            }
+          }
+        }
+      }
+    } else if (id.value === ID.BLOCK_GROUP) {
+      const groupLen = bodyEnd - bodyStart;
+      if (groupLen > 0 && groupLen <= 256 * 1024 && await need(pos, bodyStart - pos + groupLen)) {
+        parseBlockGroupBuffer(
+          buf.subarray(at(bodyStart), at(bodyStart) + groupLen),
+          wanted,
+          cues,
+          clusterTime
+        );
+      }
     }
-    if (header.size < 0) break;
+    if (size.unknown) break;
     pos = bodyEnd;
   }
   return cues;
 }
 
-async function handleBlock(src, start, size, wanted, cues, clusterTime) {
-  if (size <= 0) return;
-  const head = await src.read(start, Math.min(16, size));
-  const block = parseBlockHeader(head);
-  if (!block || block.track !== wanted.number) return;
-  const textLength = size - block.offset;
-  if (textLength <= 0 || textLength > MAX_BLOCK_BYTES) return;
-  const body = await src.read(start + block.offset, textLength);
-  const frames = splitLaces(body, 0, textLength, block.lacing);
-  for (const frame of frames) {
-    pushCue(cues, clusterTime + block.relative, body.subarray(frame.offset, frame.offset + frame.length), wanted, 0);
-  }
-}
-
-async function handleBlockGroup(src, start, size, wanted, cues, clusterTime) {
-  let pos = start;
-  const end = start + size;
+/** BlockGroup 的内容已经在内存里（BLOCK + 可选 BLOCK_DURATION），直接解析。 */
+function parseBlockGroupBuffer(data, wanted, cues, clusterTime) {
+  let pos = 0;
   let duration = 0;
   let relative = 0;
   let lacing = 0;
-  let hasBlock = false;
   let blockText = null;
   let guard = 0;
-  while (pos < end && guard < 64) {
+  while (pos < data.length && guard < 64) {
     guard += 1;
-    const header = await readHeaderAt(src, pos, end);
-    if (!header) break;
-    const bodyEnd = header.size < 0 ? end : Math.min(end, header.start + header.size);
-    if (header.id === ID.BLOCK) {
-      const head = await src.read(header.start, Math.min(16, header.size));
-      const block = parseBlockHeader(head);
+    const id = readId(data, pos);
+    if (!id) break;
+    const size = readVint(data, pos + id.len);
+    if (!size) break;
+    const bodyStart = pos + id.len + size.len;
+    const bodyEnd = Math.min(data.length, bodyStart + size.value);
+    const body = data.subarray(bodyStart, bodyEnd);
+    if (id.value === ID.BLOCK) {
+      const block = parseBlockHeader(body.subarray(0, Math.min(16, body.length)));
       if (block && block.track === wanted.number) {
-        hasBlock = true;
         relative = block.relative;
         lacing = block.lacing;
-        const textLength = header.size - block.offset;
-        if (textLength > 0 && textLength <= MAX_BLOCK_BYTES) {
-          blockText = await src.read(header.start + block.offset, textLength);
-        }
+        blockText = body.subarray(block.offset);
       }
-    } else if (header.id === ID.BLOCK_DURATION) {
-      const data = await src.read(header.start, Math.min(8, header.size));
-      duration = toUint(data);
+    } else if (id.value === ID.BLOCK_DURATION) {
+      duration = toUint(body);
     }
-    if (header.size < 0) break;
+    if (size.value <= 0) break;
     pos = bodyEnd;
   }
-  if (hasBlock && blockText) {
+  if (blockText) {
     const frames = splitLaces(blockText, 0, blockText.length, lacing);
     for (const frame of frames) {
       pushCue(
