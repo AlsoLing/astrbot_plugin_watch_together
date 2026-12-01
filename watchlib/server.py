@@ -28,7 +28,7 @@ from .ffmpeg import build_command
 
 __all__ = ["ServerContext", "WatchHTTPServer", "start_server", "stop_server"]
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 CHUNK = 256 * 1024
 SESSION_ROUTE = re.compile(r"^/api/session/([0-9a-fA-F]{6,32})(?:/([a-zA-Z.-]+))?$")
 STREAM_ROUTE = re.compile(r"^/api/stream/([0-9a-fA-F]{6,32})$")
@@ -364,6 +364,9 @@ class WatchHandler(BaseHTTPRequestHandler):
             if action == "settings":
                 payload = self._json_body()
                 return self._send_json(self.ctx.engine.update_settings(session_id, payload))
+            if action == "look":
+                ok = self.ctx.engine.nudge(session_id)
+                return self._send_json({"ok": ok})
             if action == "end":
                 return self._send_json({"ok": self.ctx.engine.close(session_id)})
 

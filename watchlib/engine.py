@@ -666,6 +666,17 @@ class WatchEngine:
 
         self._spawn(self.intro(session))
 
+    def nudge(self, session_id: str) -> bool:
+        """手动「让 AI 看当前画面」：无视节奏立刻生成一条点评。"""
+
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or session.ended:
+                return False
+            session.pending = True
+        self._spawn(self._generate_ambient(session))
+        return True
+
     def schedule_chat(self, session: WatchSession, user_text: str) -> None:
         self._spawn(self.chat(session, user_text))
 

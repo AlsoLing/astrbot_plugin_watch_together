@@ -45,6 +45,7 @@
     btnRefetch: $("btnRefetch"),
     btnSubInfo: $("btnSubInfo"),
     btnDiagCopy: $("btnDiagCopy"),
+    btnLook: $("btnLook"),
     subtitleTip: $("subtitleTip"),
     noteList: $("noteList"),
     noteCount: $("noteCount"),
@@ -375,6 +376,7 @@
     el.btnSubtitle.hidden = !(info.source === "local" || !info.has_sub);
     el.btnSubInfo.hidden = Boolean(info.has_sub);
     el.btnRefetch.hidden = Boolean(info.has_sub);
+    el.btnLook.hidden = info.source === "external";
     el.subtitleTip.hidden = true;
     el.subtitleTip.innerHTML = "";
     setSubStatus("");
@@ -1227,7 +1229,18 @@
     if (state.session.source === "external") return;
     if (!isPlaying()) return;
     if (performance.now() - state.lastFrameAt < 20000) return;
-    if (el.video.readyState < 2 || !el.video.videoWidth) return;
+    const base64 = captureFrame();
+    if (!base64) return;
+    fetch(`/api/session/${state.session.id}/frame?t=${position}`, {
+      method: "POST",
+      body: base64,
+    }).catch(() => {});
+  }
+
+  /** 截当前一帧（不节流；手动「让 TA 看画面」专用）。返回 base64 或 false。 */
+  function captureFrame() {
+    if (!state.session || state.session.source === "external") return false;
+    if (el.video.readyState < 2 || !el.video.videoWidth) return false;
     try {
       const width = 480;
       const height = Math.max(1, Math.round((el.video.videoHeight * width) / el.video.videoWidth));
@@ -1236,14 +1249,37 @@
       canvasCtx.drawImage(el.video, 0, 0, width, height);
       const dataUrl = canvas.toDataURL("image/jpeg", 0.62);
       const base64 = dataUrl.split(",")[1] || "";
-      if (!base64) return;
+      if (!base64) return false;
       state.lastFrameAt = performance.now();
-      fetch(`/api/session/${state.session.id}/frame?t=${position}`, {
+      return base64;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  /** 点一下：把当前画面立刻发给 AI，让它马上说两句（不用等 20 秒的自动节奏）。 */
+  async function lookAtFrame() {
+    const session = state.session;
+    if (!session || session.source === "external") return;
+    if (!state.settings.vision) {
+      toast("先在「设置」里打开「让 AI 看画面」，它才能看画面。", true);
+      openSettings();
+      return;
+    }
+    const base64 = captureFrame();
+    if (!base64) {
+      toast("画面还没准备好，等几秒再点一次。", true);
+      return;
+    }
+    try {
+      await api(`/api/session/${session.id}/frame?t=${getPosition()}`, {
         method: "POST",
         body: base64,
-      }).catch(() => {});
+      });
+      await api(`/api/session/${session.id}/look`, { method: "POST" });
+      toast("已让 TA 看一眼当前画面，等它说两句。");
     } catch (err) {
-      /* 跨域或未就绪时忽略 */
+      toast(`让 TA 看画面失败：${err.message}`, true);
     }
   }
 
@@ -1337,6 +1373,7 @@
     renderSubtitleTip([]);
     el.btnEnd.hidden = true;
     el.btnSubtitle.hidden = true;
+    el.btnLook.hidden = true;
     el.externalPanel.hidden = true;
     el.screen.hidden = false;
     el.placeholder.hidden = false;
@@ -1440,6 +1477,7 @@
     el.btnSubtitle.addEventListener("click", () => el.localSub.click());
     el.btnSubInfo.addEventListener("click", () => showSubtitleInfo(false));
     el.btnDiagCopy.addEventListener("click", copyDiagnostics);
+    el.btnLook.addEventListener("click", lookAtFrame);
     el.btnRefetch.addEventListener("click", refetchSubtitle);
     el.btnExternal.addEventListener("click", startExternal);
     el.btnEnd.addEventListener("click", endSession);
