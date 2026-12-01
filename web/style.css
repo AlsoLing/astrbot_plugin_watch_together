@@ -70,12 +70,9 @@ input {
 .brand-mark {
   width: 40px;
   height: 40px;
-  display: grid;
-  place-items: center;
-  font-size: 21px;
   border-radius: 12px;
-  background: linear-gradient(145deg, rgba(255, 180, 84, 0.25), rgba(255, 143, 163, 0.15));
-  border: 1px solid rgba(255, 180, 84, 0.28);
+  display: block;
+  object-fit: cover;
 }
 
 .brand-text h1 {

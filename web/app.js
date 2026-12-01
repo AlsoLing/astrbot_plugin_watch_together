@@ -450,7 +450,7 @@
   async function copyDiagnostics() {
     const session = state.session;
     const lines = [
-      "一起观影 · 字幕诊断（v1.7.3）",
+      "一起观影 · 字幕诊断（v1.7.6）",
       `页面地址：${location.href}`,
       `浏览器：${navigator.userAgent}`,
       `Worker 支持：${typeof Worker !== "undefined" ? "有" : "无"} · 实际使用：${state.diag.workerUsed || "未开始"}`,
@@ -553,7 +553,10 @@
   // 内联样式兜底：就算 style.css 整个没被老内核解析，字幕也照样画在画面上。
   const INLINE_SUB_STYLE = [
     "position:absolute",
-    "text-align:center",
+    "display:flex",
+    "align-items:flex-end",
+    "justify-content:center",
+    "transform:none",
     "margin:0",
     "color:#fff",
     "white-space:pre-line",
@@ -564,7 +567,8 @@
     "pointer-events:none",
   ].join(";");
 
-  /** 字幕贴着视频实际显示区摆（object-fit:contain 有黑边时也不跑偏），并水平居中。 */
+  /** 字幕框 = 视频实际显示区（object-fit:contain 有黑边也不跑偏），
+   *  flex 把文字钉在框底、水平居中。 */
   function positionSubtitleBox() {
     if (!el.subtitleText || !el.video || !el.screen) return;
     const v = el.video.getBoundingClientRect();
@@ -573,8 +577,11 @@
     el.subtitleText.style.left = Math.max(0, v.left - s.left) + "px";
     el.subtitleText.style.top = Math.max(0, v.top - s.top) + "px";
     el.subtitleText.style.width = v.width + "px";
+    el.subtitleText.style.height = v.height + "px";
     el.subtitleText.style.right = "auto";
     el.subtitleText.style.bottom = "auto";
+    // 电影字幕的位置：底部往上留一点边距，不贴死边
+    el.subtitleText.style.paddingBottom = Math.max(8, Math.round(v.height * 0.035)) + "px";
   }
 
   function renderSubtitleFrame() {
@@ -837,7 +844,13 @@
     if (!session) return;
     if (data.type === "progress") {
       const stage =
-        data.stage === "open" ? "打开文件" : data.stage === "tracks" ? "读取轨道" : "扫描分块";
+        data.stage === "open"
+          ? "打开文件"
+          : data.stage === "tracks"
+            ? "读取轨道"
+            : data.stage === "索引"
+              ? "按索引跳转"
+              : "扫描分块";
       const stats = data.stats || {};
       const read = stats.bytes > 0 ? ` · 已读 ${Math.round(stats.bytes / 1048576)} MB` : "";
       const percent = Math.max(0, Math.min(100, Math.round(data.percent || 0)));

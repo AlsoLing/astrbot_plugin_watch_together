@@ -597,6 +597,7 @@ async function extractMkv(file, onProgress, onCues) {
   pos = segment.start;
   guard = 0;
 
+  // 单遍顺序扫描：TRACKS 先解析，Cluster 窗口化解析（视频载荷不读字节）
   while (pos < segEnd && guard < 2000000) {
     guard += 1;
     if (cancelled) break;

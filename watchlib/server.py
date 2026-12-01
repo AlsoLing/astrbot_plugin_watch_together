@@ -28,7 +28,7 @@ from .ffmpeg import build_command
 
 __all__ = ["ServerContext", "WatchHTTPServer", "start_server", "stop_server"]
 
-VERSION = "1.7.3"
+VERSION = "1.7.6"
 CHUNK = 256 * 1024
 SESSION_ROUTE = re.compile(r"^/api/session/([0-9a-fA-F]{6,32})(?:/([a-zA-Z.-]+))?$")
 STREAM_ROUTE = re.compile(r"^/api/stream/([0-9a-fA-F]{6,32})$")
@@ -40,6 +40,7 @@ STATIC_FILES = {
     "style.css": "text/css; charset=utf-8",
     "subtitle-worker.js": "application/javascript; charset=utf-8",
     "favicon.svg": "image/svg+xml",
+    "favicon.png": "image/png",
 }
 
 VIDEO_MIME = {

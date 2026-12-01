@@ -24,7 +24,7 @@ desc: |
   - 长期记忆：直接串联 LivingMemory——开场前读旧记忆，散场后写新记忆
   - 人格联动：套用 AstrBot 当前会话的人格（提示词/预设对话/名字），观影和聊天是同一个人
   - 零额外依赖：只用 Python 标准库；MKV 等格式可选 ffmpeg 实时转封装
-version: 1.7.3
+version: 1.7.6
 author: AlsoLing
 repo: https://github.com/AlsoLing/astrbot_plugin_watch_together
 astrbot_version: ">=4.5.7"
