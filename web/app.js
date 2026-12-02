@@ -450,7 +450,7 @@
   async function copyDiagnostics() {
     const session = state.session;
     const lines = [
-      "一起观影 · 字幕诊断（v1.7.6）",
+      "一起观影 · 字幕诊断（v1.7.7）",
       `页面地址：${location.href}`,
       `浏览器：${navigator.userAgent}`,
       `Worker 支持：${typeof Worker !== "undefined" ? "有" : "无"} · 实际使用：${state.diag.workerUsed || "未开始"}`,
@@ -848,9 +848,7 @@
           ? "打开文件"
           : data.stage === "tracks"
             ? "读取轨道"
-            : data.stage === "索引"
-              ? "按索引跳转"
-              : "扫描分块";
+            : "扫描分块";
       const stats = data.stats || {};
       const read = stats.bytes > 0 ? ` · 已读 ${Math.round(stats.bytes / 1048576)} MB` : "";
       const percent = Math.max(0, Math.min(100, Math.round(data.percent || 0)));

@@ -1,5 +1,19 @@
 # 更新日志
 
+## v1.7.7 · 适配 AstrBot 4.30.0 + 全插件体检
+
+- **AstrBot 4.30.0 适配**（都是加法，无破坏性改动）：
+  - `metadata.yaml` 补上 4.30 新增的 `category`（entertainment）、`links`（仓库主页 /
+    issue）、`contributors`（AlsoLing）——插件市场和详情页会展示这些；
+  - 4.30 的破坏性改动（`Context.locale` → `get_locale`、`AgentRun.session` →
+    `get_session`、`chatui` → `interactive_ui`）本插件一个都没用到；
+  - 我们依赖的核心 API（`register_web_api`、`astrbot.api.web`、`llm_generate`、
+    `Star`/`filter`/`MessageChain`）在 4.30 官方文档里仍是现行推荐用法；
+  - WebUI 视图用的 bridge（`window.AstrBotPluginView` 及别名）与 4.30 文档一致。
+- **体检**：全插件 Python/JS 语法编译通过；人格模块全是 `getattr` 防御式调用，
+  AstrBot 接口改名也只降级不崩溃；顺手清掉了回退索引直读后残留的「按索引跳转」文案。
+- logo 换成文档推荐的 256×256。
+
 ## v1.7.6 · 回退未达标的索引直读 + 字幕位置定稿
 
 - **回退**：v1.7.5 试过按 MKV 的 Cues 索引直读（跳过无关 Cluster，理论再快一个数量级），
